@@ -1,0 +1,3 @@
+import SnapCastApp
+
+SnapCastEntrypoint.run()

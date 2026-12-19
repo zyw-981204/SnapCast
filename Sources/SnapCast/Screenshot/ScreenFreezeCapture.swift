@@ -7,22 +7,27 @@ import ScreenCaptureKit
 public struct FrozenDisplayCapture {
     public let displayID: CGDirectDisplayID
     public let screen: NSScreen
-    public let scDisplay: SCDisplay
+    public let scDisplay: SCDisplay?
     public let image: CGImage
     public let backingScaleFactor: CGFloat
+    /// Logical display frame in AppKit global coordinates (defaults to `screen.frame`,
+    /// overridable for synthetic fixture canvases in automated UI tests).
+    public let screenFrame: CGRect
 
     public init(
         displayID: CGDirectDisplayID,
         screen: NSScreen,
-        scDisplay: SCDisplay,
+        scDisplay: SCDisplay? = nil,
         image: CGImage,
-        backingScaleFactor: CGFloat
+        backingScaleFactor: CGFloat,
+        screenFrame: CGRect? = nil
     ) {
         self.displayID = displayID
         self.screen = screen
         self.scDisplay = scDisplay
         self.image = image
         self.backingScaleFactor = backingScaleFactor
+        self.screenFrame = screenFrame ?? screen.frame
     }
 }
 

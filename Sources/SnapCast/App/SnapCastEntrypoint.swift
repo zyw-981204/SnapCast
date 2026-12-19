@@ -8,6 +8,42 @@ import ImageIO
 import SnapCastCore
 import UniformTypeIdentifiers
 
+// MARK: - Main Entrypoint
+
+public enum SnapCastEntrypoint {
+    @MainActor
+    public static func run() {
+        if CommandLine.arguments.contains("--smoke-test") {
+            let done = DispatchSemaphore(value: 0)
+            final class ExitBox: @unchecked Sendable {
+                var code: Int32 = 0
+            }
+            let exitBox = ExitBox()
+
+            Task.detached {
+                do {
+                    try await runSmokeTests()
+                    exitBox.code = 0
+                } catch {
+                    fputs("[FAIL] \(error.localizedDescription)\n", stderr)
+                    exitBox.code = 1
+                }
+                done.signal()
+            }
+
+            done.wait()
+            exit(exitBox.code)
+        } else {
+            let app = NSApplication.shared
+            let delegate = AppDelegate()
+            app.delegate = delegate
+            withExtendedLifetime(delegate) {
+                app.run()
+            }
+        }
+    }
+}
+
 // MARK: - Headless Smoke Test Runner
 
 enum SmokeTestError: LocalizedError {
@@ -621,35 +657,4 @@ private func makeOCRTestImage(text: String, width: Int, height: Int) throws -> C
         throw SmokeTestError.checkFailed("Failed to create OCR test CGImage")
     }
     return image
-}
-
-// MARK: - Main Entrypoint
-
-if CommandLine.arguments.contains("--smoke-test") {
-    let done = DispatchSemaphore(value: 0)
-    final class ExitBox: @unchecked Sendable {
-        var code: Int32 = 0
-    }
-    let exitBox = ExitBox()
-
-    Task.detached {
-        do {
-            try await runSmokeTests()
-            exitBox.code = 0
-        } catch {
-            fputs("[FAIL] \(error.localizedDescription)\n", stderr)
-            exitBox.code = 1
-        }
-        done.signal()
-    }
-
-    done.wait()
-    exit(exitBox.code)
-} else {
-    let app = NSApplication.shared
-    let delegate = AppDelegate()
-    app.delegate = delegate
-    withExtendedLifetime(delegate) {
-        app.run()
-    }
 }

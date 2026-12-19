@@ -11,10 +11,11 @@ public final class ScreenshotOverlayPanel: NSPanel {
     public let displayID: CGDirectDisplayID
     public var onEscapePressed: (() -> Void)?
 
-    public init(screen: NSScreen, displayID: CGDirectDisplayID) {
+    public init(screen: NSScreen, displayID: CGDirectDisplayID, contentRect: CGRect? = nil) {
+        let targetFrame = contentRect ?? screen.frame
         self.displayID = displayID
         super.init(
-            contentRect: screen.frame,
+            contentRect: targetFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -30,13 +31,25 @@ public final class ScreenshotOverlayPanel: NSPanel {
         self.acceptsMouseMovedEvents = true
         self.ignoresMouseEvents = false
         self.isReleasedWhenClosed = false
-        self.setFrame(screen.frame, display: true)
+        self.setFrame(targetFrame, display: true)
     }
 
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { true }
 
     public override func cancelOperation(_ sender: Any?) {
-        onEscapePressed?()
+        if let onEscapePressed {
+            onEscapePressed()
+        } else if let overlayView = contentView as? ScreenshotOverlayView {
+            overlayView.handleEscapeKey()
+        }
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            cancelOperation(nil)
+            return
+        }
+        super.keyDown(with: event)
     }
 }

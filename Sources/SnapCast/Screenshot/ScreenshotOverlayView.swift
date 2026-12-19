@@ -53,8 +53,8 @@ private final class PrivacyReviewBarView: NSView {
 
     private let capsule = GlassCapsuleView(cornerRadius: 10)
     private let summaryLabel = NSTextField(labelWithString: "")
-    private let confirmButton: PrivacyPillButton
-    private let cancelButton: PrivacyPillButton
+    let confirmButton: PrivacyPillButton
+    let cancelButton: PrivacyPillButton
     private let dividerView = NSView()
     private let shieldView = NSImageView()
 
@@ -109,16 +109,18 @@ private final class PrivacyReviewBarView: NSView {
 
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, capsule.frame.contains(point) else { return nil }
-        let local = capsule.convert(point, from: self)
-        return capsule.hitTest(local) ?? capsule
+        guard !isHidden else { return nil }
+        let localPoint = superview != nil ? convert(point, from: superview) : point
+        guard capsule.frame.contains(localPoint) else { return nil }
+        return capsule.hitTest(localPoint) ?? capsule
     }
 
     func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
         guard !isHidden else { return false }
-        let local = convert(pointInOverlay, from: superview)
+        let local = superview != nil ? convert(pointInOverlay, from: superview) : pointInOverlay
         return capsule.frame.contains(local)
     }
 
@@ -173,15 +175,20 @@ private final class PrivacyReviewBarView: NSView {
 }
 
 @MainActor
-private final class PrivacyPillButton: NSView {
+private final class PrivacyPillButton: NSControl {
     var title: String {
         didSet {
             if oldValue != title { needsDisplay = true }
         }
     }
-    var isEnabled: Bool = true {
-        didSet {
-            if oldValue != isEnabled { needsDisplay = true }
+    private var _isEnabled: Bool = true
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
         }
     }
     var onClick: (() -> Void)?
@@ -207,6 +214,9 @@ private final class PrivacyPillButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { title }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -226,10 +236,18 @@ private final class PrivacyPillButton: NSView {
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
 
+    override func performClick(_ sender: Any?) {
+        guard isEnabled else { return }
+        onClick?()
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         onClick?()
     }
+
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -331,16 +349,18 @@ private final class QRDecodePillView: NSView {
 
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, capsule.frame.contains(point) else { return nil }
-        let local = capsule.convert(point, from: self)
-        return capsule.hitTest(local) ?? capsule
+        guard !isHidden else { return nil }
+        let localPoint = superview != nil ? convert(point, from: superview) : point
+        guard capsule.frame.contains(localPoint) else { return nil }
+        return capsule.hitTest(localPoint) ?? capsule
     }
 
     func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
         guard !isHidden else { return false }
-        let local = convert(pointInOverlay, from: superview)
+        let local = superview != nil ? convert(pointInOverlay, from: superview) : pointInOverlay
         return capsule.frame.contains(local)
     }
 
@@ -407,10 +427,16 @@ private final class QRDecodePillView: NSView {
     }
 }
 
+/// Inline `NSTextField` accepting first-mouse clicks inside `.nonactivatingPanel` screenshot overlays.
+@MainActor
+private final class InlineAnnotationTextField: NSTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// Interactive full-screen canvas for Feishu-grade minimalist screenshot capture,
 /// 3-tier smart boundary snapping, hierarchy cycling (`Tab` / Scroll), magnetic alignment guides,
 /// auto-trim (`T`), smart privacy redact (`D`), instant beautify (`B`), dev path export (`⇧Enter`),
-/// compact precision magnifier, vector annotations, single-image Pin re-annotation, and 3-stage `Esc`.
+/// compact precision magnifier, vector annotations, single-image Pin re-annotation, and clean single-press `Esc`.
 @MainActor
 public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private enum InteractionMode {
@@ -468,7 +494,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var hoveredRectLocal: CGRect?
     private var isFullScreenHoverOverride: Bool = false
     private var previousNonFullSelectionRect: CGRect?
-    private var selectionRect: CGRect = .zero
+    internal private(set) var selectionRect: CGRect = .zero
     private var currentMouseLocal: CGPoint?
     private var hoveredHandle: ResizeHandle?
     private var activeSnapGuides: [SnapGuide] = []
@@ -487,27 +513,30 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var isCommandHeld: Bool = false
 
     // Annotation state
-    private var document = AnnotationDocument()
-    private var activeTool: AnnotationTool = .select
+    internal private(set) var document = AnnotationDocument()
+    internal private(set) var activeTool: AnnotationTool = .select
     private var lastPrivacyTool: AnnotationTool = .mosaic
-    private var activeColor: RGBAColor = SnapCastPalette.curatedColors[0]
-    private var activeLineWidth: CGFloat = 4.0
-    private var selectedAnnotationID: UUID?
+    internal private(set) var activeColor: RGBAColor = SnapCastPalette.curatedColors[0]
+    internal private(set) var activeLineWidth: CGFloat = 4.0
+    internal private(set) var selectedAnnotationID: UUID?
     private var draftAnnotation: AnnotationItem?
     private var cachedDraftFilterImage: CGImage?
     private var lastLiveFilterRenderTime: CFAbsoluteTime = 0
 
     // Wave 2: Smart Privacy Redact (`D`) interactive review state
-    private var isScanningPrivacy: Bool = false
+    internal private(set) var isScanningPrivacy: Bool = false
     private var privacyScanTask: Task<Void, Never>?
-    private var pendingPrivacyHits: [PrivacyHit] = []
+    internal private(set) var pendingPrivacyHits: [PrivacyHit] = []
     private var hoveredPrivacyHitID: UUID?
 
     // Wave 3: Instant Pixel Ruler (`R`) & Auto QR Decode Pill state
-    private var isRulerModeActive: Bool = false
-    private var currentRulerMeasurement: PixelRulerMeasurement?
+    internal private(set) var isRulerModeActive: Bool = false
+    internal private(set) var currentRulerMeasurement: PixelRulerMeasurement?
     private var qrDetectTask: Task<Void, Never>?
     private var detectedQRResult: QRDetectionResult?
+
+    // Idempotent cancel guard preventing duplicate exit invocations across keyDown / cancelOperation / multi-display panels.
+    internal private(set) var hasRequestedCancel: Bool = false
 
     // Double-click safeguard for single-click stepNumber tool
     private var lastStepClickTime: CFAbsoluteTime = 0
@@ -521,17 +550,28 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     // Subviews
     private let magnifierView: MagnifierView?
-    private let toolbarView: ScreenshotToolbarView
+    internal let toolbarView: ScreenshotToolbarView
     private let privacyReviewBar: PrivacyReviewBarView
-    private let beautifyPopover: BeautifyPopoverView
+    internal let beautifyPopover: BeautifyPopoverView
     private let qrPillView: QRDecodePillView
-    private var activeTextField: NSTextField?
+    internal private(set) var activeTextField: NSTextField?
     private var activeTextOriginInSelection: CGPoint?
     private var trackingAreaRef: NSTrackingArea?
 
     private let handleSize: CGFloat = 7.0
     private let hoveredHandleSize: CGFloat = 8.5
     private let handleHitRadius: CGFloat = 10.0
+
+    /// Logical screen frame covered by this overlay (defaults to `targetScreen.frame`,
+    /// or `capture.screenFrame` when a synthetic test canvas size is supplied).
+    public var logicalScreenFrame: CGRect {
+        capture?.screenFrame ?? targetScreen.frame
+    }
+
+    internal var isPrivacyReviewBarVisible: Bool { !privacyReviewBar.isHidden }
+    internal var privacyReviewConfirmControl: NSControl { privacyReviewBar.confirmButton }
+    internal var privacyReviewCancelControl: NSControl { privacyReviewBar.cancelButton }
+    internal var isQRPillVisible: Bool { !qrPillView.isHidden }
 
     /// Standard multi-display frozen screenshot capture initializer.
     public init(
@@ -548,10 +588,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         self.boundaryEngine = boundaryEngine
         self.showMagnifierOnHover = showMagnifierOnHover
 
-        let viewBounds = CGRect(origin: .zero, size: capture.screen.frame.size)
+        let viewBounds = CGRect(origin: .zero, size: capture.screenFrame.size)
         self.magnifierView = MagnifierView(
             sourceImage: capture.image,
-            screenSize: capture.screen.frame.size,
+            screenSize: capture.screenFrame.size,
             backingScale: capture.backingScaleFactor
         )
         self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
@@ -618,7 +658,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         qrPillView.onOpenURL = { [weak self] url in
             guard let self else { return }
             NSWorkspace.shared.open(url)
-            self.delegate?.overlayViewDidRequestCancel(self)
+            self.requestCancelOnce()
         }
 
         toolbarView.onAction = { [weak self] action in
@@ -662,6 +702,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Builds an immutable export snapshot covering either normal screen capture or re-annotate mode.
     public func makeExportSnapshot(
@@ -687,7 +728,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         return ScreenshotExportSnapshot(
             baseImage: capture.image,
             cropRectLocal: selectionRect,
-            screenSize: capture.screen.frame.size,
+            screenSize: capture.screenFrame.size,
             backingScale: capture.backingScaleFactor,
             selectionRectInView: selectionRect,
             annotations: annotations
@@ -743,23 +784,36 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     /// Initializes hover highlight immediately if the pointer is already over this display on launch.
     public func syncInitialPointerLocation(_ globalMousePoint: CGPoint) {
-        guard !isReannotateMode, targetScreen.frame.contains(globalMousePoint) else { return }
+        let frame = logicalScreenFrame
+        guard !isReannotateMode, frame.contains(globalMousePoint) else { return }
         let localPoint = CGPoint(
-            x: globalMousePoint.x - targetScreen.frame.origin.x,
-            y: globalMousePoint.y - targetScreen.frame.origin.y
+            x: globalMousePoint.x - frame.origin.x,
+            y: globalMousePoint.y - frame.origin.y
         )
         currentMouseLocal = localPoint
         updateHover(at: localPoint)
     }
 
-    // MARK: - Multi-Stage Escape Entry Point
+    // MARK: - Single-Exit Escape Entry Point (Idempotent)
 
-    /// Shared progressive `Esc` state machine called by both `keyDown` and `ScreenshotOverlayPanel.cancelOperation`:
-    /// 1) Cancel inline text / cancel privacy scan / cancel privacy hit review / dismiss beautify or magic popover
-    /// 2) Active drawing tool -> deselect back to `.select` (hides detached style popover)
-    /// 3) Confirmed selection -> clear back to idle hover (or exit cleanly in single-image re-annotate mode)
-    /// 4) Idle hover -> cancel session cleanly
+    private func requestCancelOnce() {
+        guard !hasRequestedCancel else { return }
+        hasRequestedCancel = true
+        cancelActiveTextField()
+        cancelPendingTasks()
+        draftAnnotation = nil
+        delegate?.overlayViewDidRequestCancel(self)
+    }
+
+    /// Clean, deterministic single-exit `Esc` handler:
+    /// 1. If a temporary sub-overlay is open (Pixel Ruler, inline Text editor, Privacy scan/review,
+    ///    Beautify popover, or `✨` quick-actions menu), closes ONLY that sub-overlay.
+    /// 2. Otherwise (normal screenshot overlay, whether hovering OR with a selection / drawing tool active),
+    ///    exits the entire screenshot session in ONE single press — firing `overlayViewDidRequestCancel`
+    ///    at most once (idempotent against duplicate `keyDown`, `cancelOperation`, and multi-screen signals).
     public func handleEscapeKey() {
+        guard !hasRequestedCancel else { return }
+
         if isRulerModeActive {
             exitRulerMode()
             return
@@ -789,25 +843,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         if toolbarView.dismissTransientPopovers() {
             return
         }
-        if case .selected = mode, activeTool != .select {
-            activeTool = .select
-            selectedAnnotationID = nil
-            syncToolbarState()
-            if let mouse = currentMouseLocal {
-                updateCursorForSelectedMode(at: mouse)
-            }
-            needsDisplay = true
-            return
-        }
-        if isSelectionActive() {
-            if isReannotateMode {
-                delegate?.overlayViewDidRequestCancel(self)
-            } else {
-                resetToHoverMode()
-            }
-            return
-        }
-        delegate?.overlayViewDidRequestCancel(self)
+
+        requestCancelOnce()
     }
 
     // MARK: - Tracking Areas
@@ -994,14 +1031,14 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 updateCursorForSelectedMode(at: localPoint)
                 needsDisplay = true
             } else if isReannotateMode {
-                delegate?.overlayViewDidRequestCancel(self)
+                requestCancelOnce()
             } else {
                 resetToHoverMode()
             }
             return
         }
 
-        delegate?.overlayViewDidRequestCancel(self)
+        requestCancelOnce()
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -1384,6 +1421,15 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     public override func keyDown(with event: NSEvent) {
         if activeTextField != nil {
+            if event.keyCode == 53 {
+                cancelActiveTextField()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 {
+                commitActiveTextFieldIfNeeded()
+                window?.makeFirstResponder(self)
+                return
+            }
             super.keyDown(with: event)
             return
         }
@@ -1732,7 +1778,11 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let fieldX = min(max(viewPoint.x, selectionRect.minX + 4), max(selectionRect.minX + 4, selectionRect.maxX - initialWidth - 4))
         let fieldY = min(max(viewPoint.y - fieldHeight / 2, selectionRect.minY + 4), max(selectionRect.minY + 4, selectionRect.maxY - fieldHeight - 4))
 
-        let field = NSTextField(frame: CGRect(x: fieldX, y: fieldY, width: initialWidth, height: fieldHeight))
+        let field = InlineAnnotationTextField(frame: CGRect(x: fieldX, y: fieldY, width: initialWidth, height: fieldHeight))
+        field.isEditable = true
+        field.isSelectable = true
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
@@ -1763,7 +1813,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         field.layer?.shadowOffset = CGSize(width: 0, height: -1)
         field.delegate = self
 
-        addSubview(field)
+        addSubview(field, positioned: .below, relativeTo: toolbarView)
         activeTextField = field
         activeTextOriginInSelection = CGPoint(
             x: fieldX - selectionRect.origin.x,
@@ -1941,8 +1991,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             triggerSave()
 
         case .cancel:
-            cancelActiveTextField()
-            delegate?.overlayViewDidRequestCancel(self)
+            requestCancelOnce()
 
         case .finishCopy:
             triggerCopyAndFinish()
@@ -1987,22 +2036,23 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     private func copyColorUnderCursor() {
         guard let capture else { return }
+        let frame = capture.screenFrame
         let localPoint = currentMouseLocal ?? {
             let mouse = NSEvent.mouseLocation
             return CGPoint(
-                x: mouse.x - capture.screen.frame.origin.x,
-                y: mouse.y - capture.screen.frame.origin.y
+                x: mouse.x - frame.origin.x,
+                y: mouse.y - frame.origin.y
             )
         }()
         guard bounds.contains(localPoint) else { return }
         let samplePoint = CGPoint(
-            x: min(max(localPoint.x, 0), max(0, capture.screen.frame.size.width - 0.5)),
-            y: min(max(localPoint.y, 0), max(0, capture.screen.frame.size.height - 0.5))
+            x: min(max(localPoint.x, 0), max(0, frame.size.width - 0.5)),
+            y: min(max(localPoint.y, 0), max(0, frame.size.height - 0.5))
         )
         guard let color = AnnotationRenderer.pixelColor(
             in: capture.image,
             atLocalPoint: samplePoint,
-            screenSize: capture.screen.frame.size,
+            screenSize: frame.size,
             backingScale: capture.backingScaleFactor
         ) else {
             return
@@ -2044,13 +2094,20 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         qrPillView.hide()
         magnifierView?.isHidden = true
 
-        let localMouse = currentMouseLocal ?? {
+        let frame = logicalScreenFrame
+        let rawLocalMouse = currentMouseLocal ?? {
             let pt = NSEvent.mouseLocation
-            return CGPoint(x: pt.x - targetScreen.frame.origin.x, y: pt.y - targetScreen.frame.origin.y)
+            return CGPoint(x: pt.x - frame.origin.x, y: pt.y - frame.origin.y)
         }()
-        if bounds.contains(localMouse) {
-            updateRulerMeasurement(at: localMouse)
+        let samplePoint: CGPoint
+        if bounds.contains(rawLocalMouse) {
+            samplePoint = rawLocalMouse
+        } else if isSelectionActive() {
+            samplePoint = CGPoint(x: selectionRect.midX, y: selectionRect.midY)
+        } else {
+            samplePoint = CGPoint(x: bounds.midX, y: bounds.midY)
         }
+        updateRulerMeasurement(at: samplePoint)
         NSCursor.crosshair.set()
         needsDisplay = true
     }
@@ -2916,9 +2973,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         magnifierView?.isHidden = true
         delegate?.overlayViewDidClearSelection(self)
 
+        let frame = logicalScreenFrame
         let localMouse = currentMouseLocal ?? {
             let pt = NSEvent.mouseLocation
-            return CGPoint(x: pt.x - targetScreen.frame.origin.x, y: pt.y - targetScreen.frame.origin.y)
+            return CGPoint(x: pt.x - frame.origin.x, y: pt.y - frame.origin.y)
         }()
         if bounds.contains(localMouse) {
             updateHover(at: localMouse)

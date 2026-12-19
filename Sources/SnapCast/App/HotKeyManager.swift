@@ -217,12 +217,15 @@ public final class HotKeyManager {
             return (conflict: true, status: status)
         }
 
-        if let ref = hotKeyRef {
-            hotKeyRefs[action.rawValue] = ref
+        if isSystemSymbolicHotKeyActive(combo) {
+            if let ref = hotKeyRef {
+                UnregisterEventHotKey(ref)
+            }
+            return (conflict: true, status: OSStatus(eventHotKeyExistsErr))
         }
 
-        if isSystemSymbolicHotKeyActive(combo) {
-            return (conflict: true, status: OSStatus(eventHotKeyExistsErr))
+        if let ref = hotKeyRef {
+            hotKeyRefs[action.rawValue] = ref
         }
 
         return (conflict: false, status: noErr)
@@ -236,15 +239,19 @@ public final class HotKeyManager {
             return false
         }
 
+        let relevantCarbonMask = Int(cmdKey | shiftKey | optionKey | controlKey)
         let targetCode = Int(combo.keyCode)
-        let targetMods = Int(combo.carbonModifiers)
+        let targetMods = Int(combo.carbonModifiers) & relevantCarbonMask
 
         for entry in list {
-            guard (entry["kHISymbolicHotKeyEnabled"] as? Bool) == true else { continue }
+            let enabled = (entry["kHISymbolicHotKeyEnabled"] as? Bool)
+                ?? ((entry["kHISymbolicHotKeyEnabled"] as? NSNumber)?.boolValue ?? false)
+            guard enabled else { continue }
             guard let code = entry["kHISymbolicHotKeyCode"] as? Int,
-                  let mods = entry["kHISymbolicHotKeyModifiers"] as? Int else {
+                  let rawMods = entry["kHISymbolicHotKeyModifiers"] as? Int else {
                 continue
             }
+            let mods = rawMods & relevantCarbonMask
             if code == targetCode && mods == targetMods {
                 return true
             }

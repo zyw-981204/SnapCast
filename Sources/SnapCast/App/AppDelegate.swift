@@ -139,6 +139,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 button.image?.isTemplate = false
             }
             button.toolTip = "SnapCast — 正在录屏（按 \(settings.recordingHotKey.displayString) 停止）"
+        } else if hotKeyResult.hasAnyConflict {
+            button.image = makeConflictStatusBarImage()
+            button.toolTip = "SnapCast — 快捷键 \(conflictedHotKeySummary()) 冲突，请点击菜单一键更换"
         } else {
             if let img = NSImage(
                 systemSymbolName: "camera.viewfinder",
@@ -149,6 +152,62 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             button.toolTip = "SnapCast — 截图 (\(settings.screenshotHotKey.displayString)) · 录屏 (\(settings.recordingHotKey.displayString))"
         }
+    }
+
+    private func makeConflictStatusBarImage() -> NSImage? {
+        guard let base = NSImage(
+            systemSymbolName: "camera.viewfinder",
+            accessibilityDescription: "SnapCast 快捷键冲突"
+        ) else {
+            return nil
+        }
+        let size = NSSize(width: 18, height: 18)
+        let composed = NSImage(size: size, flipped: false) { rect in
+            NSColor.labelColor.set()
+            let baseImage = base.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+            ) ?? base
+            baseImage.isTemplate = true
+            let iconSize = baseImage.size
+            let iconOrigin = NSPoint(
+                x: (rect.width - iconSize.width) / 2,
+                y: (rect.height - iconSize.height) / 2
+            )
+            baseImage.draw(
+                in: NSRect(origin: iconOrigin, size: iconSize),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+
+            // Crisp orange conflict dot at bottom-right
+            let dotRect = NSRect(x: rect.maxX - 6.5, y: 1.0, width: 5.5, height: 5.5)
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        composed.isTemplate = false
+        return composed
+    }
+
+    private func isFeishuRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            let bundle = (app.bundleIdentifier ?? "").lowercased()
+            let name = (app.localizedName ?? "").lowercased()
+            return bundle.contains("feishu") || bundle.contains("lark")
+                || name.contains("feishu") || name.contains("lark") || name.contains("飞书")
+        }
+    }
+
+    private func conflictedHotKeySummary() -> String {
+        var parts: [String] = []
+        if hotKeyResult.screenshotConflict {
+            parts.append(settings.screenshotHotKey.displayString)
+        }
+        if hotKeyResult.recordingConflict {
+            parts.append(settings.recordingHotKey.displayString)
+        }
+        return parts.joined(separator: " / ")
     }
 
     private func setupGlobalHotKeys() {
@@ -165,6 +224,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         preferencesController?.syncHotKeyResult(hotKeyResult)
+        updateStatusItemAppearance(isRecording: recordingCoordinator?.isRecording == true)
+
+        if hotKeyResult.hasAnyConflict {
+            let summary = conflictedHotKeySummary()
+            let feishuHint = (hotKeyResult.screenshotConflict
+                && settings.screenshotHotKey == .defaultScreenshot
+                && isFeishuRunning())
+                ? "（已被飞书占用）"
+                : "（已被其他应用占用）"
+            ToastHUD.shared.show(
+                "快捷键 \(summary) 冲突\(feishuHint)，请从菜单栏「设置」一键切换",
+                style: .warning,
+                duration: 3.2
+            )
+        }
     }
 
     private func applySettingsUpdate(_ updated: SnapCastSettings) {
@@ -188,23 +262,54 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
+        if hotKeyResult.hasAnyConflict {
+            let summary = conflictedHotKeySummary()
+            let feishuTag = (hotKeyResult.screenshotConflict
+                && settings.screenshotHotKey == .defaultScreenshot
+                && isFeishuRunning())
+                ? "（飞书占用）"
+                : ""
+            let conflictItem = NSMenuItem(
+                title: "快捷键 \(summary) 冲突\(feishuTag) — 点击切换",
+                action: #selector(menuActionOpenPreferences),
+                keyEquivalent: ""
+            )
+            conflictItem.target = self
+            if let warnImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.systemOrange])) {
+                warnImg.isTemplate = false
+                conflictItem.image = warnImg
+            }
+            menu.addItem(conflictItem)
+            menu.addItem(.separator())
+        }
+
         let screenshotItem = NSMenuItem(
-            title: "截图",
+            title: hotKeyResult.screenshotConflict
+                ? "截图（\(settings.screenshotHotKey.displayString) 冲突）"
+                : "截图",
             action: #selector(menuActionScreenshot),
-            keyEquivalent: settings.screenshotHotKey.menuKeyEquivalent
+            keyEquivalent: hotKeyResult.screenshotConflict ? "" : settings.screenshotHotKey.menuKeyEquivalent
         )
-        screenshotItem.keyEquivalentModifierMask = settings.screenshotHotKey.cocoaModifierFlags
+        if !hotKeyResult.screenshotConflict {
+            screenshotItem.keyEquivalentModifierMask = settings.screenshotHotKey.cocoaModifierFlags
+        }
         screenshotItem.target = self
         screenshotItem.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil)
         menu.addItem(screenshotItem)
 
         let isRecording = recordingCoordinator?.isRecording == true
+        let recordConflict = hotKeyResult.recordingConflict && !isRecording
         let recordItem = NSMenuItem(
-            title: isRecording ? "停止录屏" : "录屏",
+            title: isRecording
+                ? "停止录屏"
+                : (recordConflict ? "录屏（\(settings.recordingHotKey.displayString) 冲突）" : "录屏"),
             action: #selector(menuActionRecord),
-            keyEquivalent: settings.recordingHotKey.menuKeyEquivalent
+            keyEquivalent: recordConflict ? "" : settings.recordingHotKey.menuKeyEquivalent
         )
-        recordItem.keyEquivalentModifierMask = settings.recordingHotKey.cocoaModifierFlags
+        if !recordConflict {
+            recordItem.keyEquivalentModifierMask = settings.recordingHotKey.cocoaModifierFlags
+        }
         recordItem.target = self
         recordItem.image = NSImage(
             systemSymbolName: isRecording ? "stop.circle.fill" : "record.circle",
@@ -510,6 +615,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     } else {
                         self.hotKeyResult = self.hotKeyManager.resumeIfSuspended()
                         self.preferencesController?.syncHotKeyResult(self.hotKeyResult)
+                        self.updateStatusItemAppearance(isRecording: self.recordingCoordinator?.isRecording == true)
                     }
                 }
             )

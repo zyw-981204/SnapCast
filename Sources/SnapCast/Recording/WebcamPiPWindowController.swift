@@ -157,6 +157,8 @@ private final class WebcamCircleView: NSView {
 
     override var isOpaque: Bool { false }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     func detachSession() {
         previewLayer.session = nil
     }

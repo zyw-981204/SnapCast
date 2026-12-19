@@ -238,6 +238,7 @@ public final class OCRResultWindowController: NSWindowController, NSWindowDelega
 
     private let viewModel: OCRResultViewModel
     private let onExportCompleted: (@MainActor (URL?, String) -> Void)?
+    private var isClosed: Bool = false
 
     public init(
         image: CGImage,
@@ -288,7 +289,7 @@ public final class OCRResultWindowController: NSWindowController, NSWindowDelega
                 self?.closeWindow()
             }
         )
-        let hosting = NSHostingView(rootView: rootView)
+        let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hosting
@@ -300,6 +301,7 @@ public final class OCRResultWindowController: NSWindowController, NSWindowDelega
     }
 
     public func showAndRecognize() {
+        isClosed = false
         Self.activeRegistry[ObjectIdentifier(self)] = self
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
@@ -307,12 +309,15 @@ public final class OCRResultWindowController: NSWindowController, NSWindowDelega
     }
 
     public func closeWindow() {
+        guard !isClosed else { return }
+        isClosed = true
         viewModel.cancel()
         window?.close()
         Self.activeRegistry.removeValue(forKey: ObjectIdentifier(self))
     }
 
     public func windowWillClose(_ notification: Notification) {
+        isClosed = true
         viewModel.cancel()
         Self.activeRegistry.removeValue(forKey: ObjectIdentifier(self))
     }

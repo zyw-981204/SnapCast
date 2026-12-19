@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import SnapCastCore
+import SwiftUI
 
 /// Centralized Feishu-grade minimalist visual tokens shared across SnapCast overlays and floating HUDs.
 @MainActor
@@ -24,7 +25,7 @@ public enum SnapCastPalette {
     /// Airier overlay scrim outside active selection (`36%` black).
     public static let scrimColor = NSColor.black.withAlphaComponent(0.36)
     /// Subtle glass tint reinforcing legibility on high-brightness backgrounds.
-    public static let glassTint = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.26)
+    public static let glassTint = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.34)
     /// Hairline glass edge (`0.5pt`).
     public static let hairlineBorder = NSColor.white.withAlphaComponent(0.16)
     /// Vertical group separator inside floating toolbars.
@@ -79,12 +80,30 @@ public enum SnapCastPalette {
     }
 }
 
+/// VisualEffectView accepting first-mouse clicks inside non-activating panels.
+@MainActor
+private final class FirstMouseVisualEffectView: NSVisualEffectView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Non-interactive tint backing layer inside `GlassCapsuleView` that never intercepts pointer hits.
+@MainActor
+private final class NonInteractiveTintView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// SwiftUI hosting view that accepts first-mouse clicks immediately inside borderless `.nonactivatingPanel` overlays.
+@MainActor
+public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// Native macOS frosted glass floating capsule backed by `NSVisualEffectView` (`.hudWindow`),
 /// continuous squircle corners, `0.5pt` hairline rim, and unclipped GPU drop shadow.
 @MainActor
 public final class GlassCapsuleView: NSView {
     public let visualEffectView: NSVisualEffectView
-    private let tintView = NSView()
+    private let tintView = NonInteractiveTintView()
     public let cornerRadius: CGFloat
     public var consumesMouseDown: Bool = true
 
@@ -95,7 +114,7 @@ public final class GlassCapsuleView: NSView {
         blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
     ) {
         self.cornerRadius = cornerRadius
-        self.visualEffectView = NSVisualEffectView(frame: CGRect(origin: .zero, size: frameRect.size))
+        self.visualEffectView = FirstMouseVisualEffectView(frame: CGRect(origin: .zero, size: frameRect.size))
         super.init(frame: frameRect)
 
         wantsLayer = true
@@ -133,10 +152,17 @@ public final class GlassCapsuleView: NSView {
 
     public override var isOpaque: Bool { false }
     public override var acceptsFirstResponder: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Adds interactive controls inside the clipped vibrancy surface.
     public func addContentSubview(_ view: NSView) {
         visualEffectView.addSubview(view)
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        visualEffectView.frame = bounds
+        tintView.frame = visualEffectView.bounds
     }
 
     public override func layout() {
@@ -155,6 +181,18 @@ public final class GlassCapsuleView: NSView {
     public override func mouseDown(with event: NSEvent) {
         if !consumesMouseDown {
             super.mouseDown(with: event)
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        if !consumesMouseDown {
+            super.mouseDragged(with: event)
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if !consumesMouseDown {
+            super.mouseUp(with: event)
         }
     }
 }

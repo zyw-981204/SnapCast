@@ -1,8 +1,9 @@
 import AppKit
+import QuartzCore
 import SnapCastCore
 
 /// Actions emitted by `ScreenshotToolbarView`.
-public enum ScreenshotToolbarAction: Sendable {
+public enum ScreenshotToolbarAction: Sendable, Equatable {
     case selectTool(AnnotationTool)
     case selectColor(RGBAColor)
     case selectLineWidth(CGFloat)
@@ -24,12 +25,19 @@ public enum ScreenshotToolbarAction: Sendable {
     case finishCopy
 }
 
-/// Non-focus-stealing crisp SF Symbol icon button with subtle Feishu hover and active tint states.
+/// Non-interactive hairline divider inside toolbar capsules.
 @MainActor
-private final class ToolbarIconButton: NSView {
+private final class NonInteractiveDividerView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Non-focus-stealing crisp SF Symbol icon button (`NSControl`) with subtle Feishu hover and active tint states.
+@MainActor
+private final class ToolbarIconButton: NSControl {
     private var symbolName: String
     private let hoverTintAccent: NSColor?
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
 
     var isSelected: Bool = false {
         didSet {
@@ -37,9 +45,13 @@ private final class ToolbarIconButton: NSView {
         }
     }
 
-    var isEnabled: Bool = true {
-        didSet {
-            if oldValue != isEnabled { needsDisplay = true }
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
         }
     }
 
@@ -54,6 +66,7 @@ private final class ToolbarIconButton: NSView {
     init(
         symbolName: String,
         tooltip: String,
+        identifier: String? = nil,
         hoverTintAccent: NSColor? = nil,
         action: @escaping () -> Void
     ) {
@@ -62,6 +75,9 @@ private final class ToolbarIconButton: NSView {
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
         self.toolTip = tooltip
+        if let identifier {
+            setAccessibilityIdentifier(identifier)
+        }
         wantsLayer = true
     }
 
@@ -71,6 +87,9 @@ private final class ToolbarIconButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     func updateSymbol(_ newSymbol: String, tooltip: String? = nil) {
         if symbolName != newSymbol {
@@ -105,10 +124,18 @@ private final class ToolbarIconButton: NSView {
         isHovered = false
     }
 
+    override func performClick(_ sender: Any?) {
+        guard isEnabled else { return }
+        actionHandler()
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         actionHandler()
     }
+
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -158,8 +185,9 @@ private final class ToolbarIconButton: NSView {
 
 /// Primary Feishu-blue icon-only Checkmark pill button (`34×28pt`, zero verbose text).
 @MainActor
-private final class PrimaryCheckButton: NSView {
+private final class PrimaryCheckButton: NSControl {
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
     private var isHovered: Bool = false {
         didSet {
             if oldValue != isHovered { needsDisplay = true }
@@ -167,10 +195,23 @@ private final class PrimaryCheckButton: NSView {
     }
     private var trackingAreaRef: NSTrackingArea?
 
-    init(tooltip: String, action: @escaping () -> Void) {
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
+
+    init(tooltip: String, identifier: String? = nil, action: @escaping () -> Void) {
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: 34, height: 28))
         self.toolTip = tooltip
+        if let identifier {
+            setAccessibilityIdentifier(identifier)
+        }
         wantsLayer = true
     }
 
@@ -180,6 +221,9 @@ private final class PrimaryCheckButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -198,7 +242,10 @@ private final class PrimaryCheckButton: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -230,10 +277,21 @@ private final class PrimaryCheckButton: NSView {
 
 /// Stroke / size / intensity selector dot button (`2pt` / `4pt` / `7pt`).
 @MainActor
-private final class StrokeDotButton: NSView {
+private final class StrokeDotButton: NSControl {
     let strokeWidth: CGFloat
     private let dotDiameter: CGFloat
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
+
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
 
     var isSelected: Bool = false {
         didSet {
@@ -247,12 +305,21 @@ private final class StrokeDotButton: NSView {
     }
     private var trackingAreaRef: NSTrackingArea?
 
-    init(strokeWidth: CGFloat, dotDiameter: CGFloat, tooltip: String, action: @escaping () -> Void) {
+    init(
+        strokeWidth: CGFloat,
+        dotDiameter: CGFloat,
+        tooltip: String,
+        identifier: String? = nil,
+        action: @escaping () -> Void
+    ) {
         self.strokeWidth = strokeWidth
         self.dotDiameter = dotDiameter
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: 24, height: 24))
         self.toolTip = tooltip
+        if let identifier {
+            setAccessibilityIdentifier(identifier)
+        }
         wantsLayer = true
     }
 
@@ -262,6 +329,9 @@ private final class StrokeDotButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -280,7 +350,10 @@ private final class StrokeDotButton: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -310,9 +383,20 @@ private final class StrokeDotButton: NSView {
 
 /// Circular swatch button bound to one of the curated 6 Feishu annotation colors.
 @MainActor
-private final class ColorSwatchButton: NSView {
+private final class ColorSwatchButton: NSControl {
     let color: RGBAColor
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
+
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
 
     var isSelected: Bool = false {
         didSet {
@@ -331,6 +415,7 @@ private final class ColorSwatchButton: NSView {
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
         self.toolTip = color.hexString
+        setAccessibilityIdentifier("toolbar.style.color.\(color.hexString)")
         wantsLayer = true
     }
 
@@ -340,6 +425,9 @@ private final class ColorSwatchButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -358,7 +446,10 @@ private final class ColorSwatchButton: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -384,10 +475,21 @@ private final class ColorSwatchButton: NSView {
 
 /// Compact pill segment button used inside the Privacy Brush (`马赛克 | 模糊`) popover.
 @MainActor
-private final class PrivacyModeChip: NSView {
+private final class PrivacyModeChip: NSControl {
     private let title: String
     private let symbolName: String
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
+
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
 
     var isSelected: Bool = false {
         didSet {
@@ -401,12 +503,22 @@ private final class PrivacyModeChip: NSView {
     }
     private var trackingAreaRef: NSTrackingArea?
 
-    init(title: String, symbolName: String, tooltip: String, width: CGFloat, action: @escaping () -> Void) {
+    init(
+        title: String,
+        symbolName: String,
+        tooltip: String,
+        identifier: String? = nil,
+        width: CGFloat,
+        action: @escaping () -> Void
+    ) {
         self.title = title
         self.symbolName = symbolName
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 24))
         self.toolTip = tooltip
+        if let identifier {
+            setAccessibilityIdentifier(identifier)
+        }
         wantsLayer = true
     }
 
@@ -416,6 +528,9 @@ private final class PrivacyModeChip: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { title }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -434,7 +549,10 @@ private final class PrivacyModeChip: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -477,11 +595,23 @@ private final class PrivacyModeChip: NSView {
 
 /// Hoverable row inside the `wand.and.stars` Quick-Actions progressive-disclosure popover.
 @MainActor
-private final class QuickActionMenuRow: NSView {
+private final class QuickActionMenuRow: NSControl {
+    let toolbarAction: ScreenshotToolbarAction
     private let symbolName: String
     private let title: String
     private let shortcutLabel: String
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
+
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
 
     private var isHovered: Bool = false {
         didSet {
@@ -491,17 +621,23 @@ private final class QuickActionMenuRow: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     init(
+        toolbarAction: ScreenshotToolbarAction,
         symbolName: String,
         title: String,
         shortcutLabel: String,
+        identifier: String? = nil,
         width: CGFloat,
         action: @escaping () -> Void
     ) {
+        self.toolbarAction = toolbarAction
         self.symbolName = symbolName
         self.title = title
         self.shortcutLabel = shortcutLabel
         self.actionHandler = action
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 30))
+        if let identifier {
+            setAccessibilityIdentifier(identifier)
+        }
         wantsLayer = true
     }
 
@@ -511,6 +647,9 @@ private final class QuickActionMenuRow: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { title }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -529,7 +668,10 @@ private final class QuickActionMenuRow: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -620,29 +762,37 @@ private final class PopoverCaretView: NSView {
 public final class ScreenshotToolbarView: NSView {
     public var onAction: ((ScreenshotToolbarAction) -> Void)?
 
-    private let mainCapsule = GlassCapsuleView(cornerRadius: 10)
-    private let drawStyleCapsule = GlassCapsuleView(cornerRadius: 9)
-    private let privacyStyleCapsule = GlassCapsuleView(cornerRadius: 9)
-    private let magicMenuCapsule = GlassCapsuleView(cornerRadius: 10)
+    internal let mainCapsule = GlassCapsuleView(cornerRadius: 10)
+    internal let drawStyleCapsule = GlassCapsuleView(cornerRadius: 9)
+    internal let privacyStyleCapsule = GlassCapsuleView(cornerRadius: 9)
+    internal let magicMenuCapsule = GlassCapsuleView(cornerRadius: 10)
     private let caretView = PopoverCaretView(frame: CGRect(x: 0, y: 0, width: 10, height: 5))
 
     private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
+    private var orderedMainControls: [NSControl] = []
     private var privacyToolButton: ToolbarIconButton!
     private var undoButton: ToolbarIconButton!
     private var redoButton: ToolbarIconButton!
+    private var pinButton: ToolbarIconButton!
+    private var ocrButton: ToolbarIconButton!
+    private var recordButton: ToolbarIconButton!
     private var magicButton: ToolbarIconButton!
+    private var saveButton: ToolbarIconButton!
+    private var cancelButton: ToolbarIconButton!
+    private var doneButton: PrimaryCheckButton!
 
     private var drawStrokeButtons: [StrokeDotButton] = []
     private var drawColorButtons: [ColorSwatchButton] = []
     private var privacyStrokeButtons: [StrokeDotButton] = []
     private var mosaicModeChip: PrivacyModeChip!
     private var blurModeChip: PrivacyModeChip!
+    private var magicMenuRows: [QuickActionMenuRow] = []
 
-    private var activeTool: AnnotationTool = .select
+    internal private(set) var activeTool: AnnotationTool = .select
     private var lastPrivacyTool: AnnotationTool = .mosaic
     private var activeColor: RGBAColor = SnapCastPalette.curatedColors[0]
     private var activeLineWidth: CGFloat = 4.0
-    private var isMagicMenuOpen: Bool = false
+    internal private(set) var isMagicMenuOpen: Bool = false
 
     private var lastSelectionRect: CGRect = .zero
     private var lastContainerBounds: CGRect = .zero
@@ -660,6 +810,66 @@ public final class ScreenshotToolbarView: NSView {
     /// Current frame of the primary `38pt` glass toolbar pill in overlay coordinates.
     public var mainBarFrameInOverlay: CGRect {
         mainCapsule.frame
+    }
+
+    // MARK: - Internal Testability Accessors
+
+    internal var mainBarControls: [NSControl] { orderedMainControls }
+    internal var drawStyleControls: [NSControl] { drawStrokeButtons + drawColorButtons }
+    internal var privacyStyleControls: [NSControl] { [mosaicModeChip, blurModeChip] + privacyStrokeButtons }
+    internal var magicMenuControls: [NSControl] { magicMenuRows }
+
+    internal var visibleInteractiveControls: [NSControl] {
+        guard !isHidden else { return [] }
+        var controls: [NSControl] = []
+        if !mainCapsule.isHidden { controls.append(contentsOf: mainBarControls) }
+        if !drawStyleCapsule.isHidden { controls.append(contentsOf: drawStyleControls) }
+        if !privacyStyleCapsule.isHidden { controls.append(contentsOf: privacyStyleControls) }
+        if !magicMenuCapsule.isHidden { controls.append(contentsOf: magicMenuControls) }
+        return controls
+    }
+
+    internal var undoControl: NSControl { undoButton }
+    internal var redoControl: NSControl { redoButton }
+    internal var pinControl: NSControl { pinButton }
+    internal var ocrControl: NSControl { ocrButton }
+    internal var recordControl: NSControl { recordButton }
+    internal var magicControl: NSControl { magicButton }
+    internal var saveControl: NSControl { saveButton }
+    internal var cancelControl: NSControl { cancelButton }
+    internal var finishCopyControl: NSControl { doneButton }
+
+    internal func toolControl(for tool: AnnotationTool) -> NSControl? {
+        if tool == .mosaic || tool == .blur {
+            return privacyToolButton
+        }
+        return toolButtons[tool]
+    }
+
+    internal func colorControl(at index: Int) -> NSControl? {
+        guard index >= 0 && index < drawColorButtons.count else { return nil }
+        return drawColorButtons[index]
+    }
+
+    internal func colorControl(for color: RGBAColor) -> NSControl? {
+        drawColorButtons.first { $0.color == color }
+    }
+
+    internal func strokeControl(width: CGFloat) -> NSControl? {
+        let source = (activeTool == .mosaic || activeTool == .blur) ? privacyStrokeButtons : drawStrokeButtons
+        return source.first { abs($0.strokeWidth - width) < 0.5 }
+    }
+
+    internal func privacyModeControl(for tool: AnnotationTool) -> NSControl? {
+        switch tool {
+        case .mosaic: return mosaicModeChip
+        case .blur: return blurModeChip
+        default: return nil
+        }
+    }
+
+    internal func magicMenuControl(for action: ScreenshotToolbarAction) -> NSControl? {
+        magicMenuRows.first { $0.toolbarAction == action }
     }
 
     public override init(frame frameRect: NSRect) {
@@ -700,13 +910,16 @@ public final class ScreenshotToolbarView: NSView {
 
     public override var isOpaque: Bool { false }
     public override var acceptsFirstResponder: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden else { return nil }
+        // `point` is in `self.superview`'s coordinate space; convert into `self` once,
+        // then pass `localPoint` (which IS each candidate's superview coordinate space!) to `candidate.hitTest`.
+        let localPoint = superview != nil ? convert(point, from: superview) : point
         for candidate in [magicMenuCapsule, drawStyleCapsule, privacyStyleCapsule, mainCapsule] {
-            guard !candidate.isHidden, candidate.frame.contains(point) else { continue }
-            let local = candidate.convert(point, from: self)
-            if let hit = candidate.hitTest(local) {
+            guard !candidate.isHidden, candidate.frame.contains(localPoint) else { continue }
+            if let hit = candidate.hitTest(localPoint) {
                 return hit
             }
             return candidate
@@ -717,7 +930,7 @@ public final class ScreenshotToolbarView: NSView {
     /// Returns `true` when `pointInOverlay` lies inside any visible toolbar or popover capsule.
     public func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
         guard !isHidden else { return false }
-        let local = convert(pointInOverlay, from: superview)
+        let local = superview != nil ? convert(pointInOverlay, from: superview) : pointInOverlay
         for candidate in [mainCapsule, drawStyleCapsule, privacyStyleCapsule, magicMenuCapsule] {
             if !candidate.isHidden && candidate.frame.contains(local) {
                 return true
@@ -744,6 +957,7 @@ public final class ScreenshotToolbarView: NSView {
         canUndo: Bool,
         canRedo: Bool
     ) {
+        let toolChanged = (tool != activeTool)
         activeTool = tool
         if tool == .mosaic || tool == .blur {
             lastPrivacyTool = tool
@@ -778,7 +992,7 @@ public final class ScreenshotToolbarView: NSView {
         mosaicModeChip.isSelected = (tool == .mosaic || (tool != .blur && lastPrivacyTool == .mosaic))
         blurModeChip.isSelected = (tool == .blur)
 
-        if tool != .select && isMagicMenuOpen {
+        if (tool != .select || toolChanged) && isMagicMenuOpen {
             isMagicMenuOpen = false
             magicButton.isSelected = false
         }
@@ -824,15 +1038,18 @@ public final class ScreenshotToolbarView: NSView {
         repositionDetachedPopover()
     }
 
-    /// Gently fades the toolbar in when selection locks.
+    /// Gently fades the toolbar in when selection locks while keeping model `alphaValue == 1`
+    /// so immediate pointer hits and synchronous display snapshots always succeed.
     public func revealAnimated() {
         isHidden = false
-        alphaValue = 0
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.11
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
-        }
+        alphaValue = 1.0
+        layer?.opacity = 1.0
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.11
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(fade, forKey: "toolbarRevealOpacity")
     }
 
     // MARK: - Detached Popover Positioning
@@ -897,7 +1114,11 @@ public final class ScreenshotToolbarView: NSView {
             placeBelow = (mainFrame.minY - lastContainerBounds.minY) >= (lastContainerBounds.maxY - mainFrame.maxY)
         }
 
-        let popY = placeBelow ? belowY : aboveY
+        var popY = placeBelow ? belowY : aboveY
+        let minAllowedY = lastContainerBounds.minY + edgeMargin
+        let maxAllowedY = max(minAllowedY, lastContainerBounds.maxY - popoverSize.height - edgeMargin)
+        popY = min(max(popY, minAllowedY), maxAllowedY)
+
         popover.frame = CGRect(
             x: popX.rounded(),
             y: popY.rounded(),
@@ -937,22 +1158,36 @@ public final class ScreenshotToolbarView: NSView {
         ]
 
         for (tool, symbol, tip) in vectorTools {
-            let btn = ToolbarIconButton(symbolName: symbol, tooltip: tip) { [weak self] in
+            let btn = ToolbarIconButton(
+                symbolName: symbol,
+                tooltip: tip,
+                identifier: "toolbar.tool.\(tool.rawValue)"
+            ) { [weak self] in
                 guard let self else { return }
+                if self.isMagicMenuOpen {
+                    self.isMagicMenuOpen = false
+                    self.magicButton.isSelected = false
+                }
                 let targetTool: AnnotationTool = (self.activeTool == tool) ? .select : tool
                 self.onAction?(.selectTool(targetTool))
             }
             btn.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
             mainCapsule.addContentSubview(btn)
             toolButtons[tool] = btn
+            orderedMainControls.append(btn)
             cursorX += 28 + spacing
         }
 
         privacyToolButton = ToolbarIconButton(
             symbolName: "squareshape.split.3x3",
-            tooltip: "马赛克 / 高斯模糊 (7)"
+            tooltip: "马赛克 / 高斯模糊 (7)",
+            identifier: "toolbar.tool.privacy"
         ) { [weak self] in
             guard let self else { return }
+            if self.isMagicMenuOpen {
+                self.isMagicMenuOpen = false
+                self.magicButton.isSelected = false
+            }
             if self.activeTool == .mosaic || self.activeTool == .blur {
                 self.onAction?(.selectTool(.select))
             } else {
@@ -961,46 +1196,80 @@ public final class ScreenshotToolbarView: NSView {
         }
         privacyToolButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
         mainCapsule.addContentSubview(privacyToolButton)
+        orderedMainControls.append(privacyToolButton)
         cursorX += 28
 
         // Group 2: Undo / Redo
         cursorX = addDivider(to: mainCapsule, atX: cursorX + 5, height: 18, barHeight: mainBarHeight)
 
-        undoButton = ToolbarIconButton(symbolName: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)") { [weak self] in
+        undoButton = ToolbarIconButton(
+            symbolName: "arrow.uturn.backward",
+            tooltip: "撤销 (⌘Z)",
+            identifier: "toolbar.action.undo"
+        ) { [weak self] in
             self?.onAction?(.undo)
         }
         undoButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
         mainCapsule.addContentSubview(undoButton)
+        orderedMainControls.append(undoButton)
         cursorX += 28 + spacing
 
-        redoButton = ToolbarIconButton(symbolName: "arrow.uturn.forward", tooltip: "重做 (⌘⇧Z)") { [weak self] in
+        redoButton = ToolbarIconButton(
+            symbolName: "arrow.uturn.forward",
+            tooltip: "重做 (⌘⇧Z)",
+            identifier: "toolbar.action.redo"
+        ) { [weak self] in
             self?.onAction?(.redo)
         }
         redoButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
         mainCapsule.addContentSubview(redoButton)
+        orderedMainControls.append(redoButton)
         cursorX += 28
 
         // Group 3: Pin, OCR, Record-This-Area, Beyond-Feishu Quick Actions (✨)
         cursorX = addDivider(to: mainCapsule, atX: cursorX + 5, height: 18, barHeight: mainBarHeight)
 
-        let superActions: [(String, String, NSColor?, ScreenshotToolbarAction)] = [
-            ("pin", "贴图到屏幕 (P)", nil, .pin),
-            ("text.viewfinder", "识别文字 OCR (O)", nil, .ocr),
-            ("record.circle", "录制此区域 (V)", SnapCastPalette.dangerRed, .switchToRecord)
-        ]
-
-        for (symbol, tip, hoverTint, action) in superActions {
-            let btn = ToolbarIconButton(symbolName: symbol, tooltip: tip, hoverTintAccent: hoverTint) { [weak self] in
-                self?.onAction?(action)
-            }
-            btn.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
-            mainCapsule.addContentSubview(btn)
-            cursorX += 28 + spacing
+        pinButton = ToolbarIconButton(
+            symbolName: "pin",
+            tooltip: "贴图到屏幕 (P)",
+            identifier: "toolbar.action.pin"
+        ) { [weak self] in
+            self?.onAction?(.pin)
         }
+        pinButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
+        mainCapsule.addContentSubview(pinButton)
+        orderedMainControls.append(pinButton)
+        cursorX += 28 + spacing
+
+        ocrButton = ToolbarIconButton(
+            symbolName: "text.viewfinder",
+            tooltip: "识别文字 OCR (O)",
+            identifier: "toolbar.action.ocr"
+        ) { [weak self] in
+            self?.onAction?(.ocr)
+        }
+        ocrButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
+        mainCapsule.addContentSubview(ocrButton)
+        orderedMainControls.append(ocrButton)
+        cursorX += 28 + spacing
+
+        recordButton = ToolbarIconButton(
+            symbolName: "record.circle",
+            tooltip: "录制此区域 (V)",
+            identifier: "toolbar.action.record",
+            hoverTintAccent: SnapCastPalette.dangerRed
+        ) { [weak self] in
+            self?.onAction?(.switchToRecord)
+        }
+        recordButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
+        mainCapsule.addContentSubview(recordButton)
+        orderedMainControls.append(recordButton)
+        cursorX += 28 + spacing
 
         magicButton = ToolbarIconButton(
             symbolName: "wand.and.stars",
             tooltip: "智能工具 · 脱敏 (D) / 美化 (B) / 长截图 (L) / 测距 (R)",
+            identifier: "toolbar.action.magic",
             hoverTintAccent: SnapCastPalette.feishuBlueActiveIcon
         ) { [weak self] in
             guard let self else { return }
@@ -1010,34 +1279,46 @@ public final class ScreenshotToolbarView: NSView {
         }
         magicButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
         mainCapsule.addContentSubview(magicButton)
+        orderedMainControls.append(magicButton)
         cursorX += 28
 
         // Group 4: Save, Cancel, Primary Check-Copy
         cursorX = addDivider(to: mainCapsule, atX: cursorX + 5, height: 18, barHeight: mainBarHeight)
 
-        let saveBtn = ToolbarIconButton(symbolName: "square.and.arrow.down", tooltip: "保存 PNG (⌘S)") { [weak self] in
+        saveButton = ToolbarIconButton(
+            symbolName: "square.and.arrow.down",
+            tooltip: "保存 PNG (⌘S)",
+            identifier: "toolbar.action.save"
+        ) { [weak self] in
             self?.onAction?(.save)
         }
-        saveBtn.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
-        mainCapsule.addContentSubview(saveBtn)
+        saveButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
+        mainCapsule.addContentSubview(saveButton)
+        orderedMainControls.append(saveButton)
         cursorX += 28 + spacing
 
-        let cancelBtn = ToolbarIconButton(
+        cancelButton = ToolbarIconButton(
             symbolName: "xmark",
             tooltip: "取消 (Esc)",
+            identifier: "toolbar.action.cancel",
             hoverTintAccent: SnapCastPalette.dangerRed
         ) { [weak self] in
             self?.onAction?(.cancel)
         }
-        cancelBtn.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
-        mainCapsule.addContentSubview(cancelBtn)
+        cancelButton.frame = CGRect(x: cursorX, y: yOffset, width: 28, height: 28)
+        mainCapsule.addContentSubview(cancelButton)
+        orderedMainControls.append(cancelButton)
         cursorX += 28 + 5
 
-        let doneBtn = PrimaryCheckButton(tooltip: "复制并完成 (Enter / 双击)") { [weak self] in
+        doneButton = PrimaryCheckButton(
+            tooltip: "复制并完成 (Enter / 双击)",
+            identifier: "toolbar.action.finishCopy"
+        ) { [weak self] in
             self?.onAction?(.finishCopy)
         }
-        doneBtn.frame = CGRect(x: cursorX, y: yOffset, width: 34, height: 28)
-        mainCapsule.addContentSubview(doneBtn)
+        doneButton.frame = CGRect(x: cursorX, y: yOffset, width: 34, height: 28)
+        mainCapsule.addContentSubview(doneButton)
+        orderedMainControls.append(doneButton)
         cursorX += 34 + 6
 
         mainBarWidth = cursorX
@@ -1056,7 +1337,12 @@ public final class ScreenshotToolbarView: NSView {
         ]
 
         for (width, dot, tip) in strokeSpecs {
-            let btn = StrokeDotButton(strokeWidth: width, dotDiameter: dot, tooltip: tip) { [weak self] in
+            let btn = StrokeDotButton(
+                strokeWidth: width,
+                dotDiameter: dot,
+                tooltip: tip,
+                identifier: "toolbar.style.stroke.\(Int(width))"
+            ) { [weak self] in
                 self?.onAction?(.selectLineWidth(width))
             }
             btn.frame = CGRect(x: cursorX, y: strokeY, width: 24, height: 24)
@@ -1090,6 +1376,7 @@ public final class ScreenshotToolbarView: NSView {
             title: "马赛克",
             symbolName: "squareshape.split.3x3",
             tooltip: "像素马赛克",
+            identifier: "toolbar.privacy.mosaic",
             width: 66
         ) { [weak self] in
             self?.lastPrivacyTool = .mosaic
@@ -1103,6 +1390,7 @@ public final class ScreenshotToolbarView: NSView {
             title: "模糊",
             symbolName: "drop.halffull",
             tooltip: "高斯模糊",
+            identifier: "toolbar.privacy.blur",
             width: 56
         ) { [weak self] in
             self?.lastPrivacyTool = .blur
@@ -1121,7 +1409,12 @@ public final class ScreenshotToolbarView: NSView {
         ]
 
         for (width, dot, tip) in intensitySpecs {
-            let btn = StrokeDotButton(strokeWidth: width, dotDiameter: dot, tooltip: tip) { [weak self] in
+            let btn = StrokeDotButton(
+                strokeWidth: width,
+                dotDiameter: dot,
+                tooltip: tip,
+                identifier: "toolbar.privacy.intensity.\(Int(width))"
+            ) { [weak self] in
                 self?.onAction?(.selectLineWidth(width))
             }
             btn.frame = CGRect(x: cursorX, y: itemY, width: 24, height: 24)
@@ -1140,9 +1433,11 @@ public final class ScreenshotToolbarView: NSView {
         var cursorY: CGFloat = 6
 
         let copyBase64Row = QuickActionMenuRow(
+            toolbarAction: .copyBase64,
             symbolName: "chevron.left.forwardslash.chevron.right",
             title: "复制 Base64",
             shortcutLabel: "",
+            identifier: "toolbar.magic.copyBase64",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1150,12 +1445,15 @@ public final class ScreenshotToolbarView: NSView {
         }
         copyBase64Row.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(copyBase64Row)
+        magicMenuRows.append(copyBase64Row)
         cursorY += 30
 
         let copyPathRow = QuickActionMenuRow(
+            toolbarAction: .saveAndCopyPath,
             symbolName: "link",
             title: "保存并复制路径",
             shortcutLabel: "⇧↩",
+            identifier: "toolbar.magic.saveAndCopyPath",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1163,14 +1461,17 @@ public final class ScreenshotToolbarView: NSView {
         }
         copyPathRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(copyPathRow)
+        magicMenuRows.append(copyPathRow)
         cursorY += 30
 
         cursorY = addHorizontalDivider(to: magicMenuCapsule, atY: cursorY, width: magicMenuWidth)
 
         let paddedRow = QuickActionMenuRow(
+            toolbarAction: .autoTrimPadded,
             symbolName: "square.dashed",
             title: "均等留白 (+16pt)",
             shortcutLabel: "⇧T",
+            identifier: "toolbar.magic.autoTrimPadded",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1178,12 +1479,15 @@ public final class ScreenshotToolbarView: NSView {
         }
         paddedRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(paddedRow)
+        magicMenuRows.append(paddedRow)
         cursorY += 30
 
         let tightRow = QuickActionMenuRow(
+            toolbarAction: .autoTrimTight,
             symbolName: "crop",
             title: "自动裁白边",
             shortcutLabel: "T",
+            identifier: "toolbar.magic.autoTrimTight",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1191,14 +1495,17 @@ public final class ScreenshotToolbarView: NSView {
         }
         tightRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(tightRow)
+        magicMenuRows.append(tightRow)
         cursorY += 30
 
         cursorY = addHorizontalDivider(to: magicMenuCapsule, atY: cursorY, width: magicMenuWidth)
 
         let pixelRulerRow = QuickActionMenuRow(
+            toolbarAction: .pixelRuler,
             symbolName: "ruler",
             title: "像素测距",
             shortcutLabel: "R",
+            identifier: "toolbar.magic.pixelRuler",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1206,12 +1513,15 @@ public final class ScreenshotToolbarView: NSView {
         }
         pixelRulerRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(pixelRulerRow)
+        magicMenuRows.append(pixelRulerRow)
         cursorY += 30
 
         let scrollCaptureRow = QuickActionMenuRow(
+            toolbarAction: .scrollCapture,
             symbolName: "arrow.up.and.down.text.horizontal",
             title: "滚动长截图",
             shortcutLabel: "L",
+            identifier: "toolbar.magic.scrollCapture",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1219,12 +1529,15 @@ public final class ScreenshotToolbarView: NSView {
         }
         scrollCaptureRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(scrollCaptureRow)
+        magicMenuRows.append(scrollCaptureRow)
         cursorY += 30
 
         let beautifyRow = QuickActionMenuRow(
+            toolbarAction: .beautify,
             symbolName: "sparkles.rectangle.stack",
             title: "美化背景",
             shortcutLabel: "B",
+            identifier: "toolbar.magic.beautify",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1232,12 +1545,15 @@ public final class ScreenshotToolbarView: NSView {
         }
         beautifyRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(beautifyRow)
+        magicMenuRows.append(beautifyRow)
         cursorY += 30
 
         let smartRedactRow = QuickActionMenuRow(
+            toolbarAction: .smartRedact,
             symbolName: "shield.lefthalf.filled",
             title: "智能脱敏",
             shortcutLabel: "D",
+            identifier: "toolbar.magic.smartRedact",
             width: magicMenuWidth
         ) { [weak self] in
             self?.dismissTransientPopovers()
@@ -1245,13 +1561,14 @@ public final class ScreenshotToolbarView: NSView {
         }
         smartRedactRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(smartRedactRow)
+        magicMenuRows.append(smartRedactRow)
         cursorY += 30 + 6
 
         magicMenuCapsule.frame = CGRect(x: 0, y: 0, width: magicMenuWidth, height: cursorY)
     }
 
     private func addHorizontalDivider(to container: GlassCapsuleView, atY y: CGFloat, width: CGFloat) -> CGFloat {
-        let divider = NSView(frame: CGRect(x: 10, y: y + 4, width: width - 20, height: 1))
+        let divider = NonInteractiveDividerView(frame: CGRect(x: 10, y: y + 4, width: width - 20, height: 1))
         divider.wantsLayer = true
         divider.layer?.backgroundColor = SnapCastPalette.dividerColor.cgColor
         container.addContentSubview(divider)
@@ -1259,7 +1576,7 @@ public final class ScreenshotToolbarView: NSView {
     }
 
     private func addDivider(to container: GlassCapsuleView, atX x: CGFloat, height: CGFloat, barHeight: CGFloat) -> CGFloat {
-        let divider = NSView(frame: CGRect(x: x, y: (barHeight - height) / 2, width: 1, height: height))
+        let divider = NonInteractiveDividerView(frame: CGRect(x: x, y: (barHeight - height) / 2, width: 1, height: height))
         divider.wantsLayer = true
         divider.layer?.backgroundColor = SnapCastPalette.dividerColor.cgColor
         container.addContentSubview(divider)

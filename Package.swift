@@ -32,8 +32,8 @@ let package = Package(
                 .linkedFramework("AppKit")
             ]
         ),
-        .executableTarget(
-            name: "SnapCast",
+        .target(
+            name: "SnapCastApp",
             dependencies: ["SnapCastCore"],
             path: "Sources/SnapCast",
             linkerSettings: [
@@ -48,9 +48,14 @@ let package = Package(
                 .linkedFramework("CoreVideo")
             ]
         ),
+        .executableTarget(
+            name: "SnapCast",
+            dependencies: ["SnapCastApp", "SnapCastCore"],
+            path: "Sources/SnapCastMain"
+        ),
         .testTarget(
             name: "SnapCastTests",
-            dependencies: ["SnapCastCore"],
+            dependencies: ["SnapCastCore", "SnapCastApp"],
             path: "Tests/SnapCastTests"
         )
     ]

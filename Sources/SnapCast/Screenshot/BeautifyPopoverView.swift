@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import QuartzCore
 import SnapCastCore
 import SwiftUI
 
@@ -367,10 +368,15 @@ public final class BeautifyPopoverView: NSView {
 
     private let glassCapsule = GlassCapsuleView(cornerRadius: 12)
     private let viewModel = BeautifyPopoverViewModel()
-    private var hostingView: NSHostingView<BeautifyPopoverContent>!
+    private var hostingView: FirstMouseHostingView<BeautifyPopoverContent>!
 
     private let popoverWidth: CGFloat = 288
     private let popoverHeight: CGFloat = 376
+
+    internal var popoverFrameInOverlay: CGRect { glassCapsule.frame }
+    internal var currentOutputImage: CGImage? { viewModel.currentOutputImage() }
+    internal var currentConfig: BeautifyConfig { viewModel.config }
+    internal var isRenderingPreview: Bool { viewModel.isRendering }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -387,8 +393,9 @@ public final class BeautifyPopoverView: NSView {
                 self?.onClose?()
             }
         )
-        let hosting = NSHostingView(rootView: root)
+        let hosting = FirstMouseHostingView(rootView: root)
         hosting.appearance = NSAppearance(named: .darkAqua)
+        hosting.autoresizingMask = [.width, .height]
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         self.hostingView = hosting
@@ -405,16 +412,18 @@ public final class BeautifyPopoverView: NSView {
 
     public override var isOpaque: Bool { false }
     public override var acceptsFirstResponder: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, glassCapsule.frame.contains(point) else { return nil }
-        let local = glassCapsule.convert(point, from: self)
-        return glassCapsule.hitTest(local) ?? glassCapsule
+        guard !isHidden else { return nil }
+        let localPoint = superview != nil ? convert(point, from: superview) : point
+        guard glassCapsule.frame.contains(localPoint) else { return nil }
+        return glassCapsule.hitTest(localPoint) ?? glassCapsule
     }
 
     public func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
         guard !isHidden else { return false }
-        let local = convert(pointInOverlay, from: superview)
+        let local = superview != nil ? convert(pointInOverlay, from: superview) : pointInOverlay
         return glassCapsule.frame.contains(local)
     }
 
@@ -445,12 +454,14 @@ public final class BeautifyPopoverView: NSView {
         hostingView.frame = CGRect(origin: .zero, size: anchored.size)
 
         isHidden = false
-        alphaValue = 0
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.13
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
-        }
+        alphaValue = 1.0
+        layer?.opacity = 1.0
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.13
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(fade, forKey: "beautifyRevealOpacity")
     }
 
     public func dismiss() {

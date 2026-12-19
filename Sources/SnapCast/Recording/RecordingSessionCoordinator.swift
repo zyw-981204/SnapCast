@@ -176,6 +176,7 @@ public final class RecordingSessionCoordinator {
     }
 
     public func cancelSession() {
+        guard isInSelectionOrCountdown else { return }
         dismissSelectionPanels()
         cancelCountdown()
         if let pending = startCaptureTask {
@@ -365,6 +366,7 @@ public final class RecordingSessionCoordinator {
     }
 
     private func cancelCountdown() {
+        guard countdownTask != nil || countdownKeyMonitor != nil || countdownPanel != nil else { return }
         countdownTask?.cancel()
         countdownTask = nil
         if let monitor = countdownKeyMonitor {
@@ -588,10 +590,14 @@ public final class RecordingSessionCoordinator {
     }
 
     private func dismissSelectionPanels() {
-        for panel in selectionPanels {
+        let panels = selectionPanels
+        selectionPanels.removeAll()
+        for panel in panels {
+            panel.onCancel = nil
+            panel.onStartRecording = nil
+            panel.onSelectionBegan = nil
             panel.orderOut(nil)
         }
-        selectionPanels.removeAll()
     }
 
     private func clearSelectionsExcept(_ activePanel: RecordingOverlayPanel) {

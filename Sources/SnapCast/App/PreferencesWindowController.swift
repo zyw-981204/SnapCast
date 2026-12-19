@@ -2,7 +2,7 @@ import AppKit
 import SnapCastCore
 import SwiftUI
 
-fileprivate enum SettingsTab: String, CaseIterable, Identifiable {
+enum SettingsTab: String, CaseIterable, Identifiable {
     case general
     case shortcuts
     case capture
@@ -26,13 +26,13 @@ fileprivate enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
-fileprivate enum HotKeySlot: Equatable {
+enum HotKeySlot: Equatable {
     case screenshot
     case recording
 }
 
 @MainActor
-fileprivate final class PreferencesViewModel: ObservableObject {
+final class PreferencesViewModel: ObservableObject {
     @Published var selectedTab: SettingsTab = .general
     @Published var settings: SnapCastSettings
     @Published var hasScreenPermission: Bool
@@ -122,7 +122,8 @@ fileprivate final class PreferencesViewModel: ObservableObject {
         }
     }
 
-    private func handleRecorderKeyEvent(_ event: NSEvent) -> NSEvent? {
+    @discardableResult
+    func handleRecorderKeyEvent(_ event: NSEvent) -> NSEvent? {
         guard let activeSlot = recordingSlot else { return event }
 
         // Escape cancels recording immediately without changing the current shortcut.
@@ -249,6 +250,8 @@ fileprivate final class PreferencesViewModel: ObservableObject {
 public final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     private let viewModel: PreferencesViewModel
     private var appActiveObserver: NSObjectProtocol?
+
+    internal var testViewModel: PreferencesViewModel { viewModel }
 
     public init(
         settings: SnapCastSettings,
@@ -392,6 +395,7 @@ private struct PreferencesRootView: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(isSelected ? Self.accentBlue.opacity(0.12) : Color.clear)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -847,6 +851,7 @@ private struct HotKeyRecorderControl: View {
                         lineWidth: isRecording ? 1.5 : 1
                     )
             )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(isRecording ? "按下组合键完成设置，或按 Esc 取消" : "点击录制新快捷键")
@@ -917,6 +922,7 @@ private struct PresetChipButton: View {
                             lineWidth: 0.75
                         )
                 )
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
     }

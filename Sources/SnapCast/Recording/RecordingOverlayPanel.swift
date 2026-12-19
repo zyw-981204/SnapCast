@@ -3,21 +3,33 @@ import CoreGraphics
 import SnapCastCore
 import SwiftUI
 
-// MARK: - Shared Recording Glass Material
+// MARK: - Passthrough Recording Glass Material
+
+@MainActor
+private final class PassthroughTintView: NSView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class PassthroughRecordingEffectView: NSVisualEffectView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
 
 struct RecordingVisualEffectBackground: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .hudWindow
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
 
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
+        let view = PassthroughRecordingEffectView()
         view.material = material
         view.blendingMode = blendingMode
         view.state = .active
         view.appearance = NSAppearance(named: .darkAqua)
         view.wantsLayer = true
 
-        let tint = NSView(frame: view.bounds)
+        let tint = PassthroughTintView(frame: view.bounds)
         tint.autoresizingMask = [.width, .height]
         tint.wantsLayer = true
         tint.layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.26).cgColor
@@ -92,6 +104,7 @@ final class RecordingConfigBarState: ObservableObject {
 @MainActor
 public final class RecordingOverlayPanel: NSPanel {
     public let targetScreen: NSScreen
+    private let panelOriginFrame: CGRect
     private let configState: RecordingConfigBarState
     private let canvasView: RecordingSelectionCanvasView
 
@@ -103,19 +116,23 @@ public final class RecordingOverlayPanel: NSPanel {
         screen: NSScreen,
         windows: [WindowInfo],
         initialGlobalRect: CGRect?,
-        initialOptions: RecordingSelectionOptions
+        initialOptions: RecordingSelectionOptions,
+        contentRect: CGRect? = nil
     ) {
+        let resolvedFrame = contentRect ?? screen.frame
         self.targetScreen = screen
+        self.panelOriginFrame = resolvedFrame
         self.configState = RecordingConfigBarState(options: initialOptions)
         self.canvasView = RecordingSelectionCanvasView(
-            frame: CGRect(origin: .zero, size: screen.frame.size),
+            frame: CGRect(origin: .zero, size: resolvedFrame.size),
             screen: screen,
+            panelGlobalFrame: resolvedFrame,
             windows: windows,
             configState: configState
         )
 
         super.init(
-            contentRect: screen.frame,
+            contentRect: resolvedFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -126,6 +143,7 @@ public final class RecordingOverlayPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = false
         acceptsMouseMovedEvents = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         contentView = canvasView
@@ -133,8 +151,8 @@ public final class RecordingOverlayPanel: NSPanel {
         canvasView.onStart = { [weak self] localRect in
             guard let self else { return }
             let globalRect = CGRect(
-                x: self.targetScreen.frame.origin.x + localRect.origin.x,
-                y: self.targetScreen.frame.origin.y + localRect.origin.y,
+                x: self.panelOriginFrame.origin.x + localRect.origin.x,
+                y: self.panelOriginFrame.origin.y + localRect.origin.y,
                 width: localRect.width,
                 height: localRect.height
             )
@@ -151,11 +169,11 @@ public final class RecordingOverlayPanel: NSPanel {
         if let initialGlobalRect {
             let local = CoordinateMapper.appKitRectToScreenLocal(
                 initialGlobalRect,
-                screenFrame: screen.frame
+                screenFrame: resolvedFrame
             )
             let clamped = CoordinateMapper.clampRect(
                 local,
-                to: CGRect(origin: .zero, size: screen.frame.size)
+                to: CGRect(origin: .zero, size: resolvedFrame.size)
             )
             if clamped.width >= 16, clamped.height >= 16 {
                 canvasView.setSelection(clamped)
@@ -170,8 +188,22 @@ public final class RecordingOverlayPanel: NSPanel {
         canvasView.handleEscape()
     }
 
+    public override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Esc: close popover if open, else exit in ONE press
+            canvasView.handleEscape()
+            return
+        }
+        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+            if canvasView.hasSelection {
+                canvasView.confirmStart()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.keyCode == 53 { // 2-stage Esc: clear selection first -> exit on 2nd Esc
+        if event.keyCode == 53 { // Esc: close popover if open, else exit in ONE press
             canvasView.handleEscape()
             return true
         }
@@ -186,6 +218,44 @@ public final class RecordingOverlayPanel: NSPanel {
 
     public func clearSelection() {
         canvasView.clearSelection()
+    }
+
+    // MARK: - Internal Testability Accessors
+
+    internal var selectionRect: CGRect? {
+        canvasView.selectionRect
+    }
+
+    internal var hasSelection: Bool {
+        canvasView.hasSelection
+    }
+
+    internal var isSettingsPopoverOpen: Bool {
+        configState.isSettingsPopoverOpen
+    }
+
+    internal var isConfigBarVisible: Bool {
+        !(canvasView.configBarHost?.isHidden ?? true)
+    }
+
+    internal var configBarView: NSView? {
+        canvasView.configBarHost
+    }
+
+    internal var settingsPopoverView: NSView? {
+        canvasView.settingsPopoverHost
+    }
+
+    internal func toggleSettingsPopover() {
+        canvasView.toggleSettingsPopover()
+    }
+
+    internal func setSelection(_ rect: CGRect) {
+        canvasView.setSelection(rect)
+    }
+
+    internal func handleEscape() {
+        canvasView.handleEscape()
     }
 }
 
@@ -207,16 +277,18 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 
     private let screen: NSScreen
+    private let panelGlobalFrame: CGRect
     private let windows: [WindowInfo]
     private let configState: RecordingConfigBarState
 
     private var hoveredWindowLocalRect: CGRect?
-    private var selectionRect: CGRect?
+    private(set) var selectionRect: CGRect?
     private var dragMode: DragMode = .none
     private var trackingAreaRef: NSTrackingArea?
+    private var didFinishSession: Bool = false
 
-    private var configBarHost: NSHostingView<RecordingFloatingConfigBar>?
-    private var settingsPopoverHost: NSHostingView<RecordingGearPopoverView>?
+    private(set) var configBarHost: FirstMouseHostingView<RecordingFloatingConfigBar>?
+    private(set) var settingsPopoverHost: FirstMouseHostingView<RecordingGearPopoverView>?
 
     var onStart: ((CGRect) -> Void)?
     var onCancel: (() -> Void)?
@@ -225,10 +297,12 @@ private final class RecordingSelectionCanvasView: NSView {
     init(
         frame: NSRect,
         screen: NSScreen,
+        panelGlobalFrame: CGRect,
         windows: [WindowInfo],
         configState: RecordingConfigBarState
     ) {
         self.screen = screen
+        self.panelGlobalFrame = panelGlobalFrame
         self.windows = windows
         self.configState = configState
         super.init(frame: frame)
@@ -241,6 +315,8 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -266,8 +342,18 @@ private final class RecordingSelectionCanvasView: NSView {
         triggerStart()
     }
 
-    /// 2-stage Escape: close gear popover / clear active selection first, then exit on next Esc.
+    /// Single-press Escape: closes the gear popover if open, otherwise exits recording selection in ONE press.
+    /// Guarded idempotently so duplicate keyDown / cancelOperation / multi-panel calls never double-fire `onCancel`.
     func handleEscape() {
+        if configState.isSettingsPopoverOpen {
+            closeSettingsPopover()
+            return
+        }
+        triggerCancelOnce()
+    }
+
+    /// Right-click shortcut: closes popover if open, resets active selection if present, or exits cleanly.
+    func handleRightClick() {
         if configState.isSettingsPopoverOpen {
             closeSettingsPopover()
             return
@@ -276,6 +362,13 @@ private final class RecordingSelectionCanvasView: NSView {
             clearSelection()
             return
         }
+        triggerCancelOnce()
+    }
+
+    private func triggerCancelOnce() {
+        guard !didFinishSession else { return }
+        didFinishSession = true
+        closeSettingsPopover()
         onCancel?()
     }
 
@@ -301,13 +394,13 @@ private final class RecordingSelectionCanvasView: NSView {
         settingsPopoverHost?.isHidden = true
     }
 
-    private func toggleSettingsPopover() {
+    func toggleSettingsPopover() {
         configState.isSettingsPopoverOpen.toggle()
         updateSettingsPopoverLayout()
     }
 
     private func setupSubViews() {
-        let bar = NSHostingView(
+        let bar = FirstMouseHostingView(
             rootView: RecordingFloatingConfigBar(
                 state: configState,
                 onRequestMicrophone: { [weak self] in
@@ -320,7 +413,7 @@ private final class RecordingSelectionCanvasView: NSView {
                     self?.triggerStart()
                 },
                 onCancel: { [weak self] in
-                    self?.onCancel?()
+                    self?.triggerCancelOnce()
                 }
             )
         )
@@ -328,7 +421,7 @@ private final class RecordingSelectionCanvasView: NSView {
         addSubview(bar)
         self.configBarHost = bar
 
-        let popover = NSHostingView(
+        let popover = FirstMouseHostingView(
             rootView: RecordingGearPopoverView(
                 state: configState,
                 onToggleFullScreen: { [weak self] in
@@ -368,7 +461,9 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 
     private func triggerStart() {
+        guard !didFinishSession else { return }
         guard let rect = selectionRect, rect.width >= 8, rect.height >= 8 else { return }
+        didFinishSession = true
         closeSettingsPopover()
         onStart?(rect)
     }
@@ -433,7 +528,7 @@ private final class RecordingSelectionCanvasView: NSView {
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 53: // 2-stage Esc
+        case 53: // Single-press Esc (closes popover if open, else exits immediately)
             handleEscape()
         case 36, 76: // Return / Enter
             if hasSelection {
@@ -455,7 +550,7 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        handleEscape()
+        handleRightClick()
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -466,18 +561,18 @@ private final class RecordingSelectionCanvasView: NSView {
 
         let localPt = convert(event.locationInWindow, from: nil)
         let globalPt = CGPoint(
-            x: screen.frame.origin.x + localPt.x,
-            y: screen.frame.origin.y + localPt.y
+            x: panelGlobalFrame.origin.x + localPt.x,
+            y: panelGlobalFrame.origin.y + localPt.y
         )
 
         if let snapped = CoordinateMapper.snapWindow(
             at: globalPt,
             windows: windows,
-            screenFrame: screen.frame
+            screenFrame: panelGlobalFrame
         ) {
             let local = CoordinateMapper.appKitRectToScreenLocal(
                 snapped.appKitFrame,
-                screenFrame: screen.frame
+                screenFrame: panelGlobalFrame
             )
             hoveredWindowLocalRect = CoordinateMapper.clampRect(local, to: bounds)
         } else {
@@ -791,6 +886,7 @@ private struct RecordingFloatingConfigBar: View {
                                 Capsule(style: .continuous)
                                     .fill(selected ? RecordingPalette.accentBlue : Color.clear)
                             )
+                            .contentShape(Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -837,6 +933,7 @@ private struct RecordingFloatingConfigBar: View {
                     .foregroundStyle(.white.opacity(0.76))
                     .frame(width: 26, height: 26)
                     .background(Color.white.opacity(0.08), in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("取消 (Esc)")
@@ -850,6 +947,7 @@ private struct RecordingFloatingConfigBar: View {
                 }
                 .frame(width: 36, height: 26)
                 .background(RecordingPalette.recordRed, in: Capsule(style: .continuous))
+                .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
             .help("开始录制 (Enter)")
@@ -897,6 +995,7 @@ private struct PillIconButton: View {
                     Circle()
                         .fill(isActive && !isDisabled ? RecordingPalette.accentBlue.opacity(0.85) : Color.clear)
                 )
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -992,6 +1091,7 @@ private struct RecordingGearPopoverView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .buttonStyle(.plain)
         }
@@ -1021,6 +1121,7 @@ private struct RecordingGearPopoverView: View {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(isSelected ? RecordingPalette.accentBlue : Color.white.opacity(0.10))
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1173,6 +1274,8 @@ private final class HoverTrackingContainerView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
     private var trackingAreaRef: NSTrackingArea?
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingAreaRef {
@@ -1245,6 +1348,7 @@ public final class RecordingControlBarPanel: NSPanel {
         hasShadow = false
         isMovableByWindowBackground = true
         hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let container = HoverTrackingContainerView(frame: CGRect(origin: .zero, size: panelSize))
@@ -1254,7 +1358,7 @@ public final class RecordingControlBarPanel: NSPanel {
             }
         }
 
-        let hosting = NSHostingView(
+        let hosting = FirstMouseHostingView(
             rootView: RecordingControlBarView(
                 model: model,
                 onTogglePause: onTogglePause,
@@ -1330,6 +1434,7 @@ private struct RecordingControlBarView: View {
                         Circle()
                             .fill(Color.white.opacity(model.isPaused ? 0.24 : 0.12))
                     )
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(model.isStopping)
@@ -1351,6 +1456,7 @@ private struct RecordingControlBarView: View {
                             .frame(width: 7.5, height: 7.5)
                     }
                 }
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(model.isStopping)
@@ -1364,6 +1470,7 @@ private struct RecordingControlBarView: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .frame(width: 22, height: 22)
                         .background(Color.white.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("放弃本次录制")

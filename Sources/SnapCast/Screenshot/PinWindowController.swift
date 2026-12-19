@@ -20,14 +20,33 @@ private final class PinFloatingPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            cancelOperation(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
 }
 
-/// Compact `22×20pt` icon button inside the hover-only Pin micro-toolbar.
+/// Compact `22×20pt` icon button (`NSControl`) inside the hover-only Pin micro-toolbar.
 @MainActor
-private final class PinMicroButton: NSView {
+private final class PinMicroButton: NSControl {
     private let symbolName: String
     private let hoverAccent: NSColor?
     private let actionHandler: () -> Void
+    private var _isEnabled: Bool = true
+
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
 
     var isActive: Bool = false {
         didSet {
@@ -57,6 +76,9 @@ private final class PinMicroButton: NSView {
     }
 
     override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -75,7 +97,10 @@ private final class PinMicroButton: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func mouseDown(with event: NSEvent) { actionHandler() }
+    override func performClick(_ sender: Any?) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; actionHandler() }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -112,10 +137,11 @@ private final class PinMicroButton: NSView {
     }
 }
 
-/// Clickable icon surface rendered INSIDE `GlassCapsuleView` so the eye glyph stays crisp above the vibrancy layer.
+/// Clickable icon surface (`NSControl`) rendered INSIDE `GlassCapsuleView` so the eye glyph stays crisp above the vibrancy layer.
 @MainActor
-private final class UnghostPillIconView: NSView {
+private final class UnghostPillIconView: NSControl {
     private let onExitGhost: () -> Void
+    private var _isEnabled: Bool = true
     private var isHovered: Bool = false {
         didSet {
             if oldValue != isHovered { needsDisplay = true }
@@ -123,11 +149,22 @@ private final class UnghostPillIconView: NSView {
     }
     private var trackingAreaRef: NSTrackingArea?
 
+    override var isEnabled: Bool {
+        get { _isEnabled }
+        set {
+            if _isEnabled != newValue {
+                _isEnabled = newValue
+                needsDisplay = true
+            }
+        }
+    }
+
     init(frame: NSRect, onExitGhost: @escaping () -> Void) {
         self.onExitGhost = onExitGhost
         super.init(frame: frame)
         wantsLayer = true
         toolTip = "退出幽灵穿透"
+        setAccessibilityIdentifier("pin.unghost.button")
     }
 
     @available(*, unavailable)
@@ -136,6 +173,10 @@ private final class UnghostPillIconView: NSView {
     }
 
     override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { toolTip }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -162,10 +203,20 @@ private final class UnghostPillIconView: NSView {
         NSCursor.arrow.set()
     }
 
-    override func mouseDown(with event: NSEvent) {
+    override func performClick(_ sender: Any?) {
+        guard isEnabled else { return }
         NSCursor.arrow.set()
         onExitGhost()
     }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        NSCursor.arrow.set()
+        onExitGhost()
+    }
+
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -215,6 +266,7 @@ private final class UnghostPillView: NSView {
     }
 
     override var isOpaque: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Universal fallback inline OCR selection overlay backed by `SnapCastCore.VisionOCRService` (`OCRTextBox`).
@@ -252,6 +304,7 @@ private final class PinOCRSelectionOverlay: NSView {
 
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func updateBoxes(_ newBoxes: [OCRTextBox]) {
         boxes = newBoxes
@@ -681,6 +734,7 @@ private final class PinImageContentView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func cancelBackgroundTasks() {
         inlineTextTask?.cancel()
@@ -1360,12 +1414,15 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
 
     private let image: CGImage
     private let baseLogicalSize: CGSize
-    private var zoomScale: CGFloat = 1.0
+    internal private(set) var zoomScale: CGFloat = 1.0
     private var currentOpacity: CGFloat = 1.0
     private var preGhostOpacity: CGFloat = 1.0
-    private var isGhostMode: Bool = false
+    internal private(set) var isGhostMode: Bool = false
     private let contentViewRef: PinImageContentView
-    private var unghostPanel: NSPanel?
+    internal private(set) var unghostPanel: NSPanel?
+    private var isClosed: Bool = false
+
+    internal var pinContentView: NSView { contentViewRef }
 
     private let settingsProvider: (@MainActor () -> SnapCastSettings)?
     private let onRequestOCR: (@MainActor (CGImage) -> Void)?
@@ -1516,6 +1573,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
 
     /// Presents the floating pin window and retains this controller until it closes.
     public func showPin() {
+        isClosed = false
         Self.activeRegistry[ObjectIdentifier(self)] = self
         guard let panel = window else { return }
         panel.orderFrontRegardless()
@@ -1524,6 +1582,8 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func closePin() {
+        guard !isClosed else { return }
+        isClosed = true
         dismissUnghostPill()
         contentViewRef.cancelBackgroundTasks()
         window?.close()
@@ -1531,6 +1591,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        isClosed = true
         dismissUnghostPill()
         contentViewRef.cancelBackgroundTasks()
         Self.activeRegistry.removeValue(forKey: ObjectIdentifier(self))
@@ -1683,13 +1744,13 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func adjustZoom(by delta: CGFloat) {
+    internal func adjustZoom(by delta: CGFloat) {
         let factor = exp(delta)
         let target = min(max(zoomScale * factor, 0.25), 4.0)
         setZoom(scale: target)
     }
 
-    private func setZoom(scale: CGFloat) {
+    internal func setZoom(scale: CGFloat) {
         guard let panel = window else { return }
         let clamped = min(max(scale, 0.25), 4.0)
         zoomScale = clamped

@@ -71,6 +71,8 @@ private final class QuickOverlayDragHostView: NSView, NSDraggingSource, NSFilePr
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         didStartDrag = false
@@ -219,6 +221,7 @@ public final class RecordingQuickOverlayController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.panel = panel
 
@@ -285,7 +288,7 @@ public final class RecordingQuickOverlayController {
             self?.updateHover(inside)
         }
 
-        let hosting = NSHostingView(
+        let hosting = FirstMouseHostingView(
             rootView: QuickOverlayCardView(
                 result: result,
                 model: model,
@@ -428,6 +431,8 @@ private final class FullCardHoverTrackerView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
     private var trackingAreaRef: NSTrackingArea?
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingAreaRef {
@@ -534,6 +539,7 @@ private struct QuickOverlayCardView: View {
                                 .foregroundStyle(.white.opacity(0.9))
                                 .frame(width: 20, height: 20)
                                 .background(Color.black.opacity(0.58), in: Circle())
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .opacity(model.isHovering ? 1 : 0.65)
@@ -635,6 +641,7 @@ private struct QuickCardActionButton: View {
             .frame(maxWidth: .infinity)
             .frame(height: 36)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1513,6 +1520,7 @@ private struct RecordingTrimTimelineBar: View {
                         )
                 }
                 .coordinateSpace(name: "trimTimeline")
+                .allowsHitTesting(!viewModel.isExporting)
             }
             .frame(height: 30)
         }
@@ -1572,6 +1580,7 @@ private struct PresetExportPillButton: View {
                         lineWidth: 0.5
                     )
             )
+            .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)

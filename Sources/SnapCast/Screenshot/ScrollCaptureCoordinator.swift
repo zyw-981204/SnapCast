@@ -575,7 +575,7 @@ public final class ScrollCaptureCoordinator {
             onFinish: { [weak self] in self?.finish() },
             onCancel: { [weak self] in self?.cancel() }
         )
-        let hosting = NSHostingView(rootView: rootView)
+        let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.appearance = NSAppearance(named: .darkAqua)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor

@@ -16,6 +16,14 @@ private final class QuickHistoryFloatingPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.keyCode == 53 { // Esc closes drawer cleanly
+            onEscape?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private enum HistoryFilterKind: String, CaseIterable, Identifiable {
@@ -298,9 +306,15 @@ private final class QuickHistoryViewModel: ObservableObject {
 
 // MARK: - SwiftUI Drawer Views
 
+@MainActor
+private final class PassthroughDrawerEffectView: NSVisualEffectView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private struct DrawerVisualEffectView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
+        let view = PassthroughDrawerEffectView()
         view.material = .hudWindow
         view.blendingMode = .behindWindow
         view.state = .active
@@ -811,7 +825,7 @@ public final class QuickHistoryPanelController: NSObject, NSWindowDelegate {
             self?.hide()
         }
 
-        let hosting = NSHostingView(rootView: QuickHistoryDrawerView(viewModel: viewModel))
+        let hosting = FirstMouseHostingView(rootView: QuickHistoryDrawerView(viewModel: viewModel))
         hosting.frame = CGRect(origin: .zero, size: panelSize)
         hosting.autoresizingMask = [.width, .height]
         created.contentView = hosting

@@ -20,7 +20,10 @@ public final class ScreenshotSessionCoordinator {
     private var activeBoundaryEngines: [CGDirectDisplayID: BoundarySessionEngine] = [:]
     private var scrollCaptureCoordinator: ScrollCaptureCoordinator?
     private var captureTask: Task<Void, Never>?
-    private var isSessionActive: Bool = false
+    internal private(set) var isSessionActive: Bool = false
+
+    internal var activeOverlayPanels: [CGDirectDisplayID: ScreenshotOverlayPanel] { activePanels }
+    internal var activeOverlayViews: [CGDirectDisplayID: ScreenshotOverlayView] { activeViews }
 
     public init(
         settingsProvider: @escaping @MainActor () -> SnapCastSettings,
@@ -121,13 +124,17 @@ public final class ScreenshotSessionCoordinator {
     }
 
     /// Cancels any in-flight capture or dismisses all active screenshot overlay panels and boundary engines.
+    /// Idempotent so duplicate cancel signals across keyDown / cancelOperation / multi-screen panels are safe.
     public func cancelSession() {
+        guard isSessionActive || !activePanels.isEmpty || captureTask != nil || scrollCaptureCoordinator != nil else {
+            return
+        }
+        isSessionActive = false
         captureTask?.cancel()
         captureTask = nil
         scrollCaptureCoordinator?.cancel()
         scrollCaptureCoordinator = nil
         dismissAllOverlays()
-        isSessionActive = false
         NSCursor.arrow.set()
     }
 
@@ -218,8 +225,10 @@ public final class ScreenshotSessionCoordinator {
     private func dismissAllOverlays() {
         for view in activeViews.values {
             view.cancelPendingTasks()
+            view.delegate = nil
         }
         for panel in activePanels.values {
+            panel.onEscapePressed = nil
             panel.orderOut(nil)
             panel.close()
         }
@@ -439,7 +448,7 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         let snapshot = view.makeExportSnapshot(selectionRect: selectionRect, annotations: annotations)
         let globalRect = CoordinateMapper.screenLocalRectToAppKit(
             selectionRect,
-            screenFrame: view.targetScreen.frame
+            screenFrame: view.logicalScreenFrame
         )
         cancelSession()
 
@@ -459,7 +468,7 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         let snapshot = view.makeExportSnapshot(selectionRect: selectionRect, annotations: annotations)
         let globalRect = CoordinateMapper.screenLocalRectToAppKit(
             selectionRect,
-            screenFrame: view.targetScreen.frame
+            screenFrame: view.logicalScreenFrame
         )
         cancelSession()
 
@@ -474,7 +483,7 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         let screen = view.targetScreen
         let globalRect = CoordinateMapper.screenLocalRectToAppKit(
             selectionRect,
-            screenFrame: screen.frame
+            screenFrame: view.logicalScreenFrame
         )
         cancelSession()
         onSwitchToRecord(globalRect, screen)
@@ -484,7 +493,7 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         let screen = view.targetScreen
         let globalRect = CoordinateMapper.screenLocalRectToAppKit(
             selectionRect,
-            screenFrame: screen.frame
+            screenFrame: view.logicalScreenFrame
         )
         // Dismiss freeze overlays first so the user can freely scroll the live window underneath.
         cancelSession()

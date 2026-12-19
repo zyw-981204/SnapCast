@@ -260,6 +260,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             case .select:
                 if let hitID = document.hitTest(point: selPoint, tolerance: 8.0) {
                     selectedAnnotationID = hitID
+                    cachedDraftFilterImage = nil
+                    lastLiveFilterRenderTime = 0
                     mode = .movingAnnotation(id: hitID, startInSelection: selPoint, offset: .zero)
                     invalidateRenderCache(excludingAnnotationID: hitID)
                     NSCursor.closedHand.set()
@@ -305,6 +307,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
             case .rect, .ellipse, .arrow, .pen, .mosaic, .blur:
                 selectedAnnotationID = nil
+                cachedDraftFilterImage = nil
+                lastLiveFilterRenderTime = 0
                 mode = .drawingAnnotation(startInSelection: selPoint)
                 let initialPoints = activeTool == .pen ? [selPoint] : []
                 draftAnnotation = AnnotationItem(
@@ -425,6 +429,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .drawingAnnotation:
             mode = .selected
             cachedDraftFilterImage = nil
+            lastLiveFilterRenderTime = 0
             if let draft = draftAnnotation, isValidAnnotation(draft) {
                 document.add(draft)
                 selectedAnnotationID = draft.id
@@ -438,6 +443,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         case .movingAnnotation(let id, _, let offset):
             mode = .selected
+            cachedDraftFilterImage = nil
+            lastLiveFilterRenderTime = 0
             if hypot(offset.width, offset.height) > 0.5 {
                 document.move(id: id, delta: offset)
                 syncToolbarState()
@@ -1060,12 +1067,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             let now = CFAbsoluteTimeGetCurrent()
             if cachedDraftFilterImage == nil || (now - lastLiveFilterRenderTime >= 0.04) {
                 lastLiveFilterRenderTime = now
+                let baseItems = document.items.filter { $0.id != item.id }
                 cachedDraftFilterImage = AnnotationRenderer.render(
                     baseImage: capture.image,
                     cropRectLocal: selectionRect,
                     screenSize: capture.screen.frame.size,
                     backingScale: capture.backingScaleFactor,
-                    annotations: document.items + [item]
+                    annotations: baseItems + [item]
                 )
             }
             if let liveImg = cachedDraftFilterImage {

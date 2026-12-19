@@ -118,12 +118,29 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
         guard let targetWindow = window else { return }
         panel.beginSheetModal(for: targetWindow) { [weak self] response in
             guard let self, response == .OK, let destination = panel.url else { return }
+            let sourceCanonical = self.result.url.resolvingSymlinksInPath().standardizedFileURL
+            let destCanonical = destination.resolvingSymlinksInPath().standardizedFileURL
+            if destCanonical == sourceCanonical {
+                self.onShowToast?("目标路径与原录制文件相同，已保留原文件", .info)
+                return
+            }
+
             do {
                 let fm = FileManager.default
                 if fm.fileExists(atPath: destination.path) {
-                    try fm.removeItem(at: destination)
+                    let tempCopy = destination
+                        .deletingLastPathComponent()
+                        .appendingPathComponent(".snapcast-save-\(UUID().uuidString)-\(destination.lastPathComponent)")
+                    try fm.copyItem(at: self.result.url, to: tempCopy)
+                    do {
+                        _ = try fm.replaceItemAt(destination, withItemAt: tempCopy)
+                    } catch {
+                        try? fm.removeItem(at: tempCopy)
+                        throw error
+                    }
+                } else {
+                    try fm.copyItem(at: self.result.url, to: destination)
                 }
-                try fm.copyItem(at: self.result.url, to: destination)
                 self.onShowToast?("已另存为 \(destination.lastPathComponent)", .success)
             } catch {
                 self.onShowToast?("另存为失败：\(error.localizedDescription)", .error)

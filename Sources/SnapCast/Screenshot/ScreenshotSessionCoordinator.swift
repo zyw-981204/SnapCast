@@ -112,8 +112,9 @@ public final class ScreenshotSessionCoordinator {
         }
 
         if let keyPanel = primaryPanel ?? activePanels.values.first {
+            NSApp.activate()
             keyPanel.orderFrontRegardless()
-            keyPanel.makeKey()
+            keyPanel.makeKeyAndOrderFront(nil)
             if let view = activeViews[keyPanel.displayID] {
                 keyPanel.makeFirstResponder(view)
                 view.syncInitialPointerLocation(mouseLocation)

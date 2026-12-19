@@ -126,6 +126,9 @@ public actor AccessibilityBoundaryProvider {
                 break
             }
 
+            // Per HIServices/AXUIElement.h, messaging timeouts apply per handle — enforce 12ms on every walked node.
+            AXUIElementSetMessagingTimeout(element, ipcTimeoutSeconds)
+
             var valuesRef: CFArray?
             let batchStatus = AXUIElementCopyMultipleAttributeValues(
                 element,

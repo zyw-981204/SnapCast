@@ -32,6 +32,7 @@ private struct HUDVisualEffectView: NSViewRepresentable {
         view.material = .hudWindow
         view.blendingMode = .behindWindow
         view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
         view.wantsLayer = true
         return view
     }
@@ -40,6 +41,7 @@ private struct HUDVisualEffectView: NSViewRepresentable {
         nsView.material = .hudWindow
         nsView.blendingMode = .behindWindow
         nsView.state = .active
+        nsView.appearance = NSAppearance(named: .darkAqua)
     }
 }
 
@@ -61,8 +63,11 @@ private struct ToastBannerView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(
-            HUDVisualEffectView()
-                .clipShape(Capsule(style: .continuous))
+            ZStack {
+                HUDVisualEffectView()
+                Color(red: 0.09, green: 0.10, blue: 0.13).opacity(0.26)
+            }
+            .clipShape(Capsule(style: .continuous))
         )
         .overlay(
             Capsule(style: .continuous)
@@ -70,6 +75,7 @@ private struct ToastBannerView: View {
         )
         .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 4)
         .padding(10)
+        .environment(\.colorScheme, .dark)
     }
 }
 

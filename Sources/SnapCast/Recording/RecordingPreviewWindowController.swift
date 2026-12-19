@@ -52,11 +52,9 @@ private final class QuickOverlayDragHostView: NSView, NSDraggingSource, NSFilePr
     let format: RecordingFormat
     var thumbnailImage: NSImage?
 
-    var onHoverChanged: ((Bool) -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
     var onClickThumbnail: (() -> Void)?
 
-    private var trackingAreaRef: NSTrackingArea?
     private var mouseDownPoint: CGPoint?
     private var didStartDrag: Bool = false
     private let filePromiseQueue = OperationQueue()
@@ -71,29 +69,6 @@ private final class QuickOverlayDragHostView: NSView, NSDraggingSource, NSFilePr
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingAreaRef {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onHoverChanged?(false)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -302,8 +277,13 @@ public final class RecordingQuickOverlayController {
     }
 
     private func setupContentView(panelSize: CGSize) {
-        let rootContainer = NSView(frame: CGRect(origin: .zero, size: panelSize))
+        // Single hover source of truth covering the full 260×170pt card (excluding shadow margin)
+        // so moving between thumbnail, close button, and bottom action buttons never flickers hover off.
+        let rootContainer = FullCardHoverTrackerView(frame: CGRect(origin: .zero, size: panelSize))
         rootContainer.wantsLayer = true
+        rootContainer.onHoverChanged = { [weak self] inside in
+            self?.updateHover(inside)
+        }
 
         let hosting = NSHostingView(
             rootView: QuickOverlayCardView(
@@ -320,23 +300,14 @@ public final class RecordingQuickOverlayController {
         hosting.autoresizingMask = [.width, .height]
         rootContainer.addSubview(hosting)
 
-        // Overlay a transparent drag/hover receiver over the thumbnail zone (top 122pt of 260×170 card)
-        // leaving the top-right close button and bottom 48pt action strip unobstructed for direct button clicks.
+        // Overlay a transparent drag/click receiver over the thumbnail zone (top 122pt of 260×170 card)
+        // leaving the top-right close button (34pt) and bottom 48pt action strip unobstructed for clicks.
         let cardInset: CGFloat = 12
-        let dragRect = CGRect(
-            x: cardInset,
-            y: cardInset + 48,
-            width: 260,
-            height: 122
-        )
         let dragOverlay = QuickOverlayDragHostView(
-            frame: dragRect,
+            frame: CGRect(x: cardInset, y: cardInset + 48, width: 226, height: 122),
             fileURL: result.url,
             format: result.format
         )
-        dragOverlay.onHoverChanged = { [weak self] inside in
-            self?.updateHover(inside)
-        }
         dragOverlay.onDragStateChanged = { [weak self] dragging in
             guard let self else { return }
             self.model.isDragging = dragging
@@ -350,17 +321,6 @@ public final class RecordingQuickOverlayController {
             self?.expandToFullPreview()
         }
         self.dragHost = dragOverlay
-
-        // Full-card hover tracker underneath hosting so hovering the bottom action strip keeps hover active too.
-        let fullCardTracker = FullCardHoverTrackerView(frame: rootContainer.bounds)
-        fullCardTracker.autoresizingMask = [.width, .height]
-        fullCardTracker.onHoverChanged = { [weak self] inside in
-            self?.updateHover(inside)
-        }
-        rootContainer.addSubview(fullCardTracker, positioned: .below, relativeTo: hosting)
-
-        // Place drag overlay over thumbnail excluding top-right close button (30×30pt corner).
-        dragOverlay.frame = CGRect(x: cardInset, y: cardInset + 48, width: 226, height: 122)
         rootContainer.addSubview(dragOverlay)
 
         panel.contentView = rootContainer
@@ -650,6 +610,7 @@ private struct QuickOverlayCardView: View {
         )
         .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
         .padding(12)
+        .environment(\.colorScheme, .dark)
     }
 }
 

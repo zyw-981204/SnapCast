@@ -441,33 +441,30 @@ public enum AnnotationRenderer {
         let textWidth = ceil(max(suggestedSize.width, 8.0))
         let textHeight = ceil(max(suggestedSize.height, fontSize * 1.25))
 
-        let bgRect = CGRect(
-            x: origin.x,
-            y: origin.y,
-            width: textWidth + padX * 2.0,
-            height: textHeight + padY * 2.0
-        )
-
-        // High-contrast rounded pill backdrop so text remains legible on both light & dark UIs
-        let backdropColor: CGColor
-        if item.color.relativeLuminance < 0.35 {
-            backdropColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.88)
-        } else {
-            backdropColor = CGColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.76)
-        }
-
-        let bgPath = CGPath(roundedRect: bgRect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
-        ctx.saveGState()
-        ctx.setFillColor(backdropColor)
-        ctx.addPath(bgPath)
-        ctx.fillPath()
-
         let textRect = CGRect(
-            x: bgRect.minX + padX,
-            y: bgRect.minY + padY,
+            x: origin.x + padX,
+            y: origin.y + padY,
             width: textWidth + 2.0,
             height: textHeight + 2.0
         )
+
+        // Clean frameless shadow-backed typography (matches ScreenshotOverlayView WYSIWYG preview).
+        // Dark ink gets a soft light halo; bright/saturated colors get a crisp dark drop shadow.
+        ctx.saveGState()
+        if item.color.relativeLuminance < 0.35 {
+            ctx.setShadow(
+                offset: .zero,
+                blur: 3.0,
+                color: CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
+            )
+        } else {
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -1.0),
+                blur: 3.0,
+                color: CGColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.65)
+            )
+        }
+
         let textPath = CGPath(rect: textRect, transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attrString.length), textPath, nil)
         ctx.textMatrix = .identity

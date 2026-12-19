@@ -136,7 +136,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settings = updated
         preferencesController?.syncSettings(updated)
 
-        if hotKeysChanged {
+        if hotKeysChanged || hotKeyManager.isSuspended {
             hotKeyResult = hotKeyManager.reregister(
                 screenshot: updated.screenshotHotKey,
                 recording: updated.recordingHotKey

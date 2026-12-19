@@ -80,7 +80,7 @@ public final class HotKeyManager {
 
     private var currentScreenshot: HotKeyCombo = .defaultScreenshot
     private var currentRecording: HotKeyCombo = .defaultRecording
-    private var isSuspended: Bool = false
+    public private(set) var isSuspended: Bool = false
 
     public private(set) var lastRegistrationResult: HotKeyRegistrationResult = .clean
 

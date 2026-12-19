@@ -14,7 +14,14 @@ struct RecordingVisualEffectBackground: NSViewRepresentable {
         view.material = material
         view.blendingMode = blendingMode
         view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
         view.wantsLayer = true
+
+        let tint = NSView(frame: view.bounds)
+        tint.autoresizingMask = [.width, .height]
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.26).cgColor
+        view.addSubview(tint)
         return view
     }
 
@@ -22,6 +29,7 @@ struct RecordingVisualEffectBackground: NSViewRepresentable {
         nsView.material = material
         nsView.blendingMode = blendingMode
         nsView.state = .active
+        nsView.appearance = NSAppearance(named: .darkAqua)
     }
 }
 
@@ -852,6 +860,7 @@ private struct RecordingFloatingConfigBar: View {
         )
         .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 5)
         .padding(6)
+        .environment(\.colorScheme, .dark)
     }
 
     private var pillDivider: some View {
@@ -971,6 +980,7 @@ private struct RecordingGearPopoverView: View {
         )
         .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
         .padding(6)
+        .environment(\.colorScheme, .dark)
     }
 
     private func fpsChip(label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -1051,6 +1061,7 @@ private struct CountdownBadgeView: View {
                 .contentTransition(.numericText())
         }
         .frame(width: 132, height: 132)
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -1344,5 +1355,6 @@ private struct RecordingControlBarView: View {
         )
         .shadow(color: .black.opacity(0.30), radius: 10, x: 0, y: 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .environment(\.colorScheme, .dark)
     }
 }

@@ -139,6 +139,12 @@ fileprivate final class PreferencesViewModel: ObservableObject {
             return nil
         }
 
+        let currentSlotCombo = (activeSlot == .screenshot) ? settings.screenshotHotKey : settings.recordingHotKey
+        if combo == currentSlotCombo {
+            stopRecording(restoreHotKeys: true)
+            return nil
+        }
+
         let otherCombo = (activeSlot == .screenshot) ? settings.recordingHotKey : settings.screenshotHotKey
         if combo.keyCode == otherCombo.keyCode && combo.carbonModifiers == otherCombo.carbonModifiers {
             recorderHint = "与另一项快捷键相同，请更换组合"
@@ -158,7 +164,10 @@ fileprivate final class PreferencesViewModel: ObservableObject {
     }
 
     func applyScreenshotPreset(_ combo: HotKeyCombo) {
-        stopRecording(restoreHotKeys: false)
+        let willChange = settings.screenshotHotKey != combo
+            || (settings.recordingHotKey.keyCode == combo.keyCode
+                && settings.recordingHotKey.carbonModifiers == combo.carbonModifiers)
+        stopRecording(restoreHotKeys: !willChange)
         update { target in
             target.screenshotHotKey = combo
             if target.recordingHotKey.keyCode == combo.keyCode
@@ -169,7 +178,10 @@ fileprivate final class PreferencesViewModel: ObservableObject {
     }
 
     func applyRecordingPreset(_ combo: HotKeyCombo) {
-        stopRecording(restoreHotKeys: false)
+        let willChange = settings.recordingHotKey != combo
+            || (settings.screenshotHotKey.keyCode == combo.keyCode
+                && settings.screenshotHotKey.carbonModifiers == combo.carbonModifiers)
+        stopRecording(restoreHotKeys: !willChange)
         update { target in
             target.recordingHotKey = combo
             if target.screenshotHotKey.keyCode == combo.keyCode
@@ -180,7 +192,9 @@ fileprivate final class PreferencesViewModel: ObservableObject {
     }
 
     func resetDefaultHotKeys() {
-        stopRecording(restoreHotKeys: false)
+        let willChange = settings.screenshotHotKey != .defaultScreenshot
+            || settings.recordingHotKey != .defaultRecording
+        stopRecording(restoreHotKeys: !willChange)
         update { target in
             target.screenshotHotKey = .defaultScreenshot
             target.recordingHotKey = .defaultRecording

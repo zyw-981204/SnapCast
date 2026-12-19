@@ -9,6 +9,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private var settings: SnapCastSettings = .load()
     private var recentExports: [URL] = []
+    private var hotKeyResult: HotKeyRegistrationResult = .clean
 
     private let hotKeyManager = HotKeyManager()
     private var screenshotCoordinator: ScreenshotSessionCoordinator?
@@ -43,8 +44,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self?.settings ?? .load()
             },
             settingsUpdater: { [weak self] updated in
-                self?.settings = updated
-                self?.preferencesController?.syncSettings(updated)
+                self?.applySettingsUpdate(updated)
             },
             onExportCompleted: { [weak self] url, message in
                 self?.handleExportCompleted(url: url, message: message)
@@ -101,7 +101,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 button.image = img.withSymbolConfiguration(config)
                 button.image?.isTemplate = false
             }
-            button.toolTip = "SnapCast — 正在录屏（按 ⌥⇧R 停止）"
+            button.toolTip = "SnapCast — 正在录屏（按 \(settings.recordingHotKey.displayString) 停止）"
         } else {
             if let img = NSImage(
                 systemSymbolName: "camera.viewfinder",
@@ -110,12 +110,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 img.isTemplate = true
                 button.image = img
             }
-            button.toolTip = "SnapCast — 截图 (⌘⇧A) · 录屏 (⌥⇧R)"
+            button.toolTip = "SnapCast — 截图 (\(settings.screenshotHotKey.displayString)) · 录屏 (\(settings.recordingHotKey.displayString))"
         }
     }
 
     private func setupGlobalHotKeys() {
-        hotKeyManager.registerDefaultHotKeys { [weak self] action in
+        hotKeyResult = hotKeyManager.reregister(
+            screenshot: settings.screenshotHotKey,
+            recording: settings.recordingHotKey
+        ) { [weak self] action in
             guard let self else { return }
             switch action {
             case .screenshot:
@@ -124,6 +127,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self.triggerRecording()
             }
         }
+        preferencesController?.syncHotKeyResult(hotKeyResult)
+    }
+
+    private func applySettingsUpdate(_ updated: SnapCastSettings) {
+        let hotKeysChanged = updated.screenshotHotKey != settings.screenshotHotKey
+            || updated.recordingHotKey != settings.recordingHotKey
+        settings = updated
+        preferencesController?.syncSettings(updated)
+
+        if hotKeysChanged {
+            hotKeyResult = hotKeyManager.reregister(
+                screenshot: updated.screenshotHotKey,
+                recording: updated.recordingHotKey
+            )
+            preferencesController?.syncHotKeyResult(hotKeyResult)
+        }
+        updateStatusItemAppearance(isRecording: recordingCoordinator?.isRecording == true)
     }
 
     // MARK: - NSMenuDelegate
@@ -132,22 +152,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.removeAllItems()
 
         let screenshotItem = NSMenuItem(
-            title: "截图与标注",
+            title: "截图",
             action: #selector(menuActionScreenshot),
-            keyEquivalent: "a"
+            keyEquivalent: settings.screenshotHotKey.menuKeyEquivalent
         )
-        screenshotItem.keyEquivalentModifierMask = [.command, .shift]
+        screenshotItem.keyEquivalentModifierMask = settings.screenshotHotKey.cocoaModifierFlags
         screenshotItem.target = self
         screenshotItem.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil)
         menu.addItem(screenshotItem)
 
         let isRecording = recordingCoordinator?.isRecording == true
         let recordItem = NSMenuItem(
-            title: isRecording ? "停止当前录屏" : "屏幕录制（MP4 / GIF）",
+            title: isRecording ? "停止录屏" : "录屏",
             action: #selector(menuActionRecord),
-            keyEquivalent: "r"
+            keyEquivalent: settings.recordingHotKey.menuKeyEquivalent
         )
-        recordItem.keyEquivalentModifierMask = [.option, .shift]
+        recordItem.keyEquivalentModifierMask = settings.recordingHotKey.cocoaModifierFlags
         recordItem.target = self
         recordItem.image = NSImage(
             systemSymbolName: isRecording ? "stop.circle.fill" : "record.circle",
@@ -165,7 +185,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         recentExports = existingRecent
 
         if existingRecent.isEmpty {
-            let emptyItem = NSMenuItem(title: "暂无最近导出文件", action: nil, keyEquivalent: "")
+            let emptyItem = NSMenuItem(title: "暂无记录", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             recentSubmenu.addItem(emptyItem)
         } else {
@@ -186,7 +206,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             recentSubmenu.addItem(.separator())
             let clearItem = NSMenuItem(
-                title: "清空最近记录",
+                title: "清空记录",
                 action: #selector(menuActionClearRecent),
                 keyEquivalent: ""
             )
@@ -208,13 +228,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(.separator())
 
         let prefsItem = NSMenuItem(
-            title: "权限与偏好设置...",
+            title: hotKeyResult.hasAnyConflict ? "设置...（快捷键冲突）" : "设置...",
             action: #selector(menuActionOpenPreferences),
             keyEquivalent: ","
         )
         prefsItem.keyEquivalentModifierMask = [.command]
         prefsItem.target = self
-        prefsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        prefsItem.image = NSImage(
+            systemSymbolName: hotKeyResult.hasAnyConflict ? "exclamationmark.triangle" : "gearshape",
+            accessibilityDescription: nil
+        )
         menu.addItem(prefsItem)
 
         menu.addItem(.separator())
@@ -237,7 +260,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         if !PermissionManager.hasScreenCapturePermission() {
             PermissionManager.requestScreenCapturePermission()
-            ToastHUD.shared.show("请先授予屏幕录制权限，授权后重新触发截图", style: .warning)
+            ToastHUD.shared.show("请先授予屏幕录制权限", style: .warning, duration: 1.8)
             PermissionManager.openScreenCaptureSettings()
             return
         }
@@ -298,7 +321,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
-            ToastHUD.shared.show("文件已不存在：\(url.lastPathComponent)", style: .warning)
+            ToastHUD.shared.show("文件已不存在：\(url.lastPathComponent)", style: .warning, duration: 1.5)
             recentExports.removeAll { $0 == url }
         }
     }
@@ -312,7 +335,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let dirURL = try settings.ensureSaveDirectoryURL()
             NSWorkspace.shared.open(dirURL)
         } catch {
-            ToastHUD.shared.show("无法打开保存目录：\(error.localizedDescription)", style: .error)
+            ToastHUD.shared.show("无法打开保存目录：\(error.localizedDescription)", style: .error, duration: 1.8)
         }
     }
 
@@ -320,13 +343,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if preferencesController == nil {
             preferencesController = PreferencesWindowController(
                 settings: settings,
+                hotKeyResult: hotKeyResult,
                 onSettingsChanged: { [weak self] updated in
-                    self?.settings = updated
+                    self?.applySettingsUpdate(updated)
+                },
+                onHotKeyRecordingChanged: { [weak self] isRecording in
+                    guard let self else { return }
+                    if isRecording {
+                        self.hotKeyManager.suspendTemporarily()
+                    } else {
+                        self.hotKeyResult = self.hotKeyManager.resumeIfSuspended()
+                        self.preferencesController?.syncHotKeyResult(self.hotKeyResult)
+                    }
                 }
             )
         }
         preferencesController?.syncSettings(settings)
-        preferencesController?.present()
+        preferencesController?.syncHotKeyResult(hotKeyResult)
+        preferencesController?.present(selectingShortcuts: hotKeyResult.hasAnyConflict)
     }
 
     @objc private func menuActionQuit() {

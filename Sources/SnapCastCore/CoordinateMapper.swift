@@ -8,19 +8,30 @@ public struct WindowInfo: Sendable, Equatable, Identifiable {
     public let title: String
     public let appKitFrame: CGRect
     public let ownerPID: pid_t
+    public let layer: Int
+    public let cgFrame: CGRect
+    public let bundleIdentifier: String?
+
+    public var isNormalLayer: Bool { layer == 0 }
 
     public init(
         id: CGWindowID,
         ownerName: String,
         title: String,
         appKitFrame: CGRect,
-        ownerPID: pid_t
+        ownerPID: pid_t,
+        layer: Int = 0,
+        cgFrame: CGRect = .zero,
+        bundleIdentifier: String? = nil
     ) {
         self.id = id
         self.ownerName = ownerName
         self.title = title
         self.appKitFrame = appKitFrame
         self.ownerPID = ownerPID
+        self.layer = layer
+        self.cgFrame = cgFrame
+        self.bundleIdentifier = bundleIdentifier
     }
 }
 
@@ -164,21 +175,39 @@ public enum CoordinateMapper {
         windows: [WindowInfo],
         screenFrame: CGRect
     ) -> WindowInfo? {
+        overlappingWindows(at: appKitPoint, windows: windows, screenFrame: screenFrame).first
+    }
+
+    /// Returns all visible windows from `windows` (preserving front-to-back z-order) whose clipped
+    /// intersection with `screenFrame` contains `appKitPoint`. Each returned `WindowInfo` has its
+    /// `appKitFrame` clamped to `screenFrame`.
+    public static func overlappingWindows(
+        at appKitPoint: CGPoint,
+        windows: [WindowInfo],
+        screenFrame: CGRect
+    ) -> [WindowInfo] {
+        var matched: [WindowInfo] = []
+        matched.reserveCapacity(4)
         for window in windows {
             let clipped = clampRect(window.appKitFrame, to: screenFrame)
             guard clipped.width >= 1, clipped.height >= 1 else {
                 continue
             }
             if clipped.contains(appKitPoint) {
-                return WindowInfo(
-                    id: window.id,
-                    ownerName: window.ownerName,
-                    title: window.title,
-                    appKitFrame: clipped,
-                    ownerPID: window.ownerPID
+                matched.append(
+                    WindowInfo(
+                        id: window.id,
+                        ownerName: window.ownerName,
+                        title: window.title,
+                        appKitFrame: clipped,
+                        ownerPID: window.ownerPID,
+                        layer: window.layer,
+                        cgFrame: window.cgFrame,
+                        bundleIdentifier: window.bundleIdentifier
+                    )
                 )
             }
         }
-        return nil
+        return matched
     }
 }

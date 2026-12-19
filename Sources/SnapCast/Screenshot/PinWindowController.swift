@@ -3,7 +3,7 @@ import CoreGraphics
 import SnapCastCore
 import UniformTypeIdentifiers
 
-/// Borderless floating panel for Pin-to-Screen images that can accept keyboard shortcuts (`Esc`, `⌘C`, `⌘S`).
+/// Borderless floating panel for Pin-to-Screen images that supports keyboard shortcuts (`Esc`, `⌘C`, `⌘S`, `⌘W`).
 @MainActor
 private final class PinFloatingPanel: NSPanel {
     var onEscape: (() -> Void)?
@@ -16,8 +16,80 @@ private final class PinFloatingPanel: NSPanel {
     }
 }
 
+/// Compact `22×20pt` icon button inside the hover-only Pin micro-toolbar.
+@MainActor
+private final class PinMicroButton: NSView {
+    private let symbolName: String
+    private let hoverAccent: NSColor?
+    private let actionHandler: () -> Void
+
+    private var isHovered: Bool = false {
+        didSet {
+            if oldValue != isHovered { needsDisplay = true }
+        }
+    }
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(symbolName: String, tooltip: String, hoverAccent: NSColor? = nil, action: @escaping () -> Void) {
+        self.symbolName = symbolName
+        self.hoverAccent = hoverAccent
+        self.actionHandler = action
+        super.init(frame: CGRect(x: 0, y: 0, width: 22, height: 20))
+        self.toolTip = tooltip
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+    override func mouseDown(with event: NSEvent) { actionHandler() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if isHovered {
+            let path = CGPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+            ctx.setFillColor(SnapCastPalette.hoverPillFill.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+
+        let iconColor = isHovered ? (hoverAccent ?? .white) : SnapCastPalette.iconPrimary
+        guard let img = SnapCastPalette.tintedSymbol(symbolName, pointSize: 10.5, weight: .semibold, color: iconColor) else {
+            return
+        }
+        img.draw(in: CGRect(
+            x: ((bounds.width - img.size.width) / 2).rounded(),
+            y: ((bounds.height - img.size.height) / 2).rounded(),
+            width: img.size.width,
+            height: img.size.height
+        ))
+    }
+}
+
 /// Interactive image surface inside a pinned window supporting drag-anywhere,
-/// smooth scroll-wheel zoom (25%–400%), opacity controls, double-click close, and context menu.
+/// smooth scroll-wheel zoom (25%–400%), opacity cycling, hover-only frosted micro-toolbar,
+/// and right-click context menu.
 @MainActor
 private final class PinImageContentView: NSView {
     let cgImage: CGImage
@@ -28,12 +100,16 @@ private final class PinImageContentView: NSView {
     var onSaveAs: (() -> Void)?
     var onOCR: (() -> Void)?
     var onResetZoom: (() -> Void)?
+    var onCycleOpacity: (() -> Void)?
     var onSelectOpacity: ((CGFloat) -> Void)?
     var onClose: (() -> Void)?
     var currentOpacityProvider: (() -> CGFloat)?
 
+    private let microToolbar = GlassCapsuleView(cornerRadius: 7)
+    private let microToolbarSize = CGSize(width: 102, height: 24)
+    private var hoverTrackingArea: NSTrackingArea?
+
     private var lastMouseScreenLocation: NSPoint?
-    private var didDrag: Bool = false
     private var hudText: String?
     private var hudHideTask: Task<Void, Never>?
 
@@ -41,8 +117,13 @@ private final class PinImageContentView: NSView {
         self.cgImage = cgImage
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 5
+        layer?.cornerRadius = 6
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.black.withAlphaComponent(0.22).cgColor
+
+        setupMicroToolbar()
     }
 
     @available(*, unavailable)
@@ -53,12 +134,105 @@ private final class PinImageContentView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
 
+    private func setupMicroToolbar() {
+        var cursorX: CGFloat = 4
+        let yOffset: CGFloat = 2
+        let specs: [(String, String, NSColor?, () -> Void)] = [
+            ("doc.on.doc", "复制图片 (⌘C)", SnapCastPalette.feishuBlueActiveIcon, { [weak self] in self?.onCopy?() }),
+            ("text.viewfinder", "识别文字 OCR", SnapCastPalette.feishuBlueActiveIcon, { [weak self] in self?.onOCR?() }),
+            ("circle.lefthalf.filled", "切换透明度", nil, { [weak self] in self?.onCycleOpacity?() }),
+            ("xmark", "关闭贴图 (Esc)", SnapCastPalette.dangerRed, { [weak self] in self?.onClose?() })
+        ]
+        for (symbol, tip, accent, action) in specs {
+            let btn = PinMicroButton(symbolName: symbol, tooltip: tip, hoverAccent: accent, action: action)
+            btn.frame = CGRect(x: cursorX, y: yOffset, width: 22, height: 20)
+            microToolbar.addContentSubview(btn)
+            cursorX += 24
+        }
+
+        microToolbar.alphaValue = 0
+        microToolbar.isHidden = true
+        addSubview(microToolbar)
+        layoutMicroToolbar()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutMicroToolbar()
+    }
+
+    private func layoutMicroToolbar() {
+        let margin: CGFloat = 6
+        let canFit = bounds.width >= microToolbarSize.width + margin * 2 && bounds.height >= microToolbarSize.height + margin * 2
+        if !canFit {
+            microToolbar.isHidden = true
+            return
+        }
+        microToolbar.frame = CGRect(
+            x: (bounds.width - microToolbarSize.width - margin).rounded(),
+            y: (bounds.height - microToolbarSize.height - margin).rounded(),
+            width: microToolbarSize.width,
+            height: microToolbarSize.height
+        )
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setMicroToolbarVisible(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setMicroToolbarVisible(false)
+    }
+
+    private func setMicroToolbarVisible(_ visible: Bool) {
+        let margin: CGFloat = 6
+        let canFit = bounds.width >= microToolbarSize.width + margin * 2 && bounds.height >= microToolbarSize.height + margin * 2
+        guard canFit else {
+            microToolbar.isHidden = true
+            return
+        }
+
+        if visible {
+            microToolbar.isHidden = false
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                microToolbar.animator().alphaValue = 1
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                microToolbar.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    if self?.microToolbar.alphaValue == 0 {
+                        self?.microToolbar.isHidden = true
+                    }
+                }
+            })
+        }
+    }
+
     func showTransientHUD(_ text: String) {
         hudHideTask?.cancel()
         hudText = text
         needsDisplay = true
         hudHideTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1100))
+            try? await Task.sleep(for: .milliseconds(950))
             guard !Task.isCancelled else { return }
             self?.hudText = nil
             self?.needsDisplay = true
@@ -70,42 +244,48 @@ private final class PinImageContentView: NSView {
         ctx.saveGState()
         defer { ctx.restoreGState() }
 
+        // Edge-to-edge pure image pixels — no opaque inner stroke chewing border pixels.
         ctx.interpolationQuality = .high
         ctx.draw(cgImage, in: bounds)
 
-        // Subtle crisp frame so bright screenshots remain distinguishable on white backgrounds.
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.22).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.stroke(bounds.insetBy(dx: 0.5, dy: 0.5))
-
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.stroke(bounds.insetBy(dx: 1.5, dy: 1.5))
-
         if let text = hudText {
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold),
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
                 .foregroundColor: NSColor.white
             ]
             let attributed = NSAttributedString(string: text, attributes: attrs)
             let textSize = attributed.size()
-            let pillWidth = textSize.width + 20
-            let pillHeight = textSize.height + 10
+            let pillWidth = textSize.width + 18
+            let pillHeight = textSize.height + 9
             let pillRect = CGRect(
-                x: (bounds.width - pillWidth) / 2,
-                y: (bounds.height - pillHeight) / 2,
-                width: pillWidth,
-                height: pillHeight
+                x: ((bounds.width - pillWidth) / 2).rounded(),
+                y: ((bounds.height - pillHeight) / 2).rounded(),
+                width: pillWidth.rounded(),
+                height: pillHeight.rounded()
             )
-            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: pillHeight / 2, cornerHeight: pillHeight / 2, transform: nil)
-            ctx.setFillColor(NSColor(calibratedWhite: 0.08, alpha: 0.80).cgColor)
+            let pillPath = CGPath(
+                roundedRect: pillRect,
+                cornerWidth: pillHeight / 2,
+                cornerHeight: pillHeight / 2,
+                transform: nil
+            )
+            ctx.setFillColor(SnapCastPalette.badgeSurface.cgColor)
             ctx.addPath(pillPath)
             ctx.fillPath()
-            attributed.draw(at: NSPoint(x: pillRect.minX + 10, y: pillRect.minY + 5))
+            ctx.setStrokeColor(SnapCastPalette.hairlineBorder.cgColor)
+            ctx.setLineWidth(0.5)
+            ctx.addPath(pillPath)
+            ctx.strokePath()
+            attributed.draw(at: NSPoint(x: pillRect.minX + 9, y: pillRect.minY + 4.5))
         }
     }
 
     override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if !microToolbar.isHidden && microToolbar.frame.contains(local) {
+            return
+        }
+
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
 
@@ -114,7 +294,6 @@ private final class PinImageContentView: NSView {
             return
         }
         lastMouseScreenLocation = NSEvent.mouseLocation
-        didDrag = false
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -123,7 +302,6 @@ private final class PinImageContentView: NSView {
         let dx = current.x - previous.x
         let dy = current.y - previous.y
         if abs(dx) > 0.2 || abs(dy) > 0.2 {
-            didDrag = true
             onDragDelta?(dx, dy)
             lastMouseScreenLocation = current
         }
@@ -131,7 +309,6 @@ private final class PinImageContentView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         lastMouseScreenLocation = nil
-        didDrag = false
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -211,7 +388,7 @@ private final class PinImageContentView: NSView {
 
         menu.addItem(.separator())
 
-        let closeItem = NSMenuItem(title: "关闭", action: #selector(handleClose), keyEquivalent: "\u{1b}")
+        let closeItem = NSMenuItem(title: "关闭贴图", action: #selector(handleClose), keyEquivalent: "\u{1b}")
         closeItem.target = self
         menu.addItem(closeItem)
 
@@ -362,8 +539,15 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         contentViewRef.onScrollZoom = { [weak self] delta in
             self?.adjustZoom(by: delta)
         }
+        // Safeguard against accidental pin loss: double-click resets zoom (if zoomed) or copies image.
+        // Closing requires intentional Esc, ⌘W, hover ×, or right-click Close.
         contentViewRef.onDoubleClick = { [weak self] in
-            self?.closePin()
+            guard let self else { return }
+            if abs(self.zoomScale - 1.0) > 0.05 {
+                self.setZoom(scale: 1.0)
+            } else {
+                self.copyImageToPasteboard()
+            }
         }
         contentViewRef.onCopy = { [weak self] in
             self?.copyImageToPasteboard()
@@ -377,6 +561,9 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         }
         contentViewRef.onResetZoom = { [weak self] in
             self?.setZoom(scale: 1.0)
+        }
+        contentViewRef.onCycleOpacity = { [weak self] in
+            self?.cycleOpacityPreset()
         }
         contentViewRef.onSelectOpacity = { [weak self] alpha in
             self?.setOpacity(alpha)
@@ -410,6 +597,19 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         contentViewRef.showTransientHUD("\(Int((clamped * 100).rounded()))%")
     }
 
+    private func cycleOpacityPreset() {
+        let presets: [CGFloat] = [1.0, 0.70, 0.45]
+        let next: CGFloat
+        if currentOpacity > 0.85 {
+            next = presets[1]
+        } else if currentOpacity > 0.55 {
+            next = presets[2]
+        } else {
+            next = presets[0]
+        }
+        setOpacity(next)
+    }
+
     private func setOpacity(_ alpha: CGFloat) {
         let clamped = min(max(alpha, 0.2), 1.0)
         currentOpacity = clamped
@@ -441,8 +641,8 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
             pasteboard.writeObjects([nsImage])
         }
 
-        contentViewRef.showTransientHUD("已复制图片")
-        onExportCompleted?(nil, "已复制贴图到剪贴板")
+        contentViewRef.showTransientHUD("已复制")
+        onExportCompleted?(nil, "已复制贴图")
     }
 
     private func saveImageAs() {

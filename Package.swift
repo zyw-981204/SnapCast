@@ -22,6 +22,7 @@ let package = Package(
             name: "SnapCastCore",
             path: "Sources/SnapCastCore",
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("CoreMedia"),
@@ -37,6 +38,7 @@ let package = Package(
             path: "Sources/SnapCast",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("ApplicationServices"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ScreenCaptureKit"),

@@ -21,19 +21,45 @@ enum SmokeTestError: LocalizedError {
 }
 
 private func runSmokeTests() async throws {
-    // 1. SnapCastSettings + CoordinateMapper
+    // 1. SnapCastSettings + CoordinateMapper + HotKeyCombo serialization
     let settings = SnapCastSettings()
     guard !settings.saveDirectoryPath.isEmpty,
           settings.defaultRecordingFormat == .mp4,
           settings.mp4FPS == 30,
-          settings.gifFPS == 12 else {
-        throw SmokeTestError.checkFailed("SnapCastSettings default validation failed")
+          settings.gifFPS == 12,
+          !settings.countdownEnabled,
+          !settings.showMagnifierOnHover,
+          settings.autoCopyRecording,
+          !settings.soundEffectsEnabled,
+          settings.screenshotHotKey == .defaultScreenshot,
+          settings.recordingHotKey == .defaultRecording else {
+        throw SmokeTestError.checkFailed("SnapCastSettings v2 default validation failed")
     }
     let dims = CoordinateMapper.evenDimensions(for: CGSize(width: 333.3, height: 199.7), scale: 2.0)
     guard dims.width >= 2, dims.height >= 2, dims.width % 2 == 0, dims.height % 2 == 0 else {
         throw SmokeTestError.checkFailed("CoordinateMapper.evenDimensions returned odd/invalid size: \(dims)")
     }
-    print("[PASS] SnapCastSettings & CoordinateMapper (evenDimensions=\(dims.width)x\(dims.height))")
+
+    guard let parsedCombo = HotKeyCombo.from(keyCode: 0, cocoaModifiers: [.option, .shift]),
+          parsedCombo == .altOptionScreenshot,
+          parsedCombo.displayString == "⌥⇧A" else {
+        throw SmokeTestError.checkFailed("HotKeyCombo.from(keyCode:cocoaModifiers:) mismatch")
+    }
+    let encodedCombo = try JSONEncoder().encode(parsedCombo)
+    let decodedCombo = try JSONDecoder().decode(HotKeyCombo.self, from: encodedCombo)
+    guard decodedCombo == parsedCombo else {
+        throw SmokeTestError.checkFailed("HotKeyCombo Codable round-trip mismatch")
+    }
+    let legacyJSON = Data("{\"mp4FPS\":60,\"countdownEnabled\":true}".utf8)
+    let upgradedSettings = try JSONDecoder().decode(SnapCastSettings.self, from: legacyJSON)
+    guard upgradedSettings.mp4FPS == 60,
+          upgradedSettings.countdownEnabled == true,
+          upgradedSettings.screenshotHotKey == .defaultScreenshot,
+          upgradedSettings.recordingHotKey == .defaultRecording,
+          upgradedSettings.autoCopyRecording == true else {
+        throw SmokeTestError.checkFailed("SnapCastSettings legacy JSON backward-compatible decode failed")
+    }
+    print("[PASS] SnapCastSettings, HotKeyCombo & CoordinateMapper (evenDimensions=\(dims.width)x\(dims.height), hotkey=\(decodedCombo.displayString))")
 
     // 2. AnnotationRenderer (shapes + pixel-destroying mosaic)
     let baseImage = try makeSplitColorImage(width: 240, height: 160)
@@ -88,7 +114,74 @@ private func runSmokeTests() async throws {
     }
     print("[PASS] AnnotationRenderer (240x160, mosaic mutated \(changedPixelsInMosaic) pixels)")
 
-    // 3. PauseTimeline (pause/resume PTS monotonicity)
+    // 3. VisualBoundaryMap + AutoTrimEngine (synthetic card raycast/flood-box + tight/padded trim)
+    let syntheticSize = CGSize(width: 400, height: 300)
+    let expectedCard = CGRect(x: 100, y: 70, width: 200, height: 150)
+    let cardImage = try makeSyntheticCardImage(size: syntheticSize, cardRect: expectedCard)
+
+    guard let boundaryMap = VisualBoundaryMap.build(from: cardImage, screenSize: syntheticSize) else {
+        throw SmokeTestError.checkFailed("VisualBoundaryMap.build returned nil")
+    }
+    let contours = boundaryMap.detectContours(
+        atLocalPoint: CGPoint(x: expectedCard.midX, y: expectedCard.midY),
+        withinWindowLocal: CGRect(origin: .zero, size: syntheticSize)
+    )
+    guard let matchedCard = contours.first(where: { cand in
+        abs(cand.rectLocal.minX - expectedCard.minX) <= 6
+            && abs(cand.rectLocal.minY - expectedCard.minY) <= 6
+            && abs(cand.rectLocal.width - expectedCard.width) <= 8
+            && abs(cand.rectLocal.height - expectedCard.height) <= 8
+    }) else {
+        throw SmokeTestError.checkFailed("VisualBoundaryMap did not detect synthetic card; got \(contours.map(\.rectLocal))")
+    }
+    print("[PASS] VisualBoundaryMap (detected synthetic card \(Int(matchedCard.rectLocal.width))x\(Int(matchedCard.rectLocal.height)), confidence=\(String(format: "%.2f", matchedCard.confidence)))")
+
+    let looseSelection = CGRect(x: 40, y: 20, width: 320, height: 250)
+    guard let tightRect = AutoTrimEngine.trim(
+        selectionLocal: looseSelection,
+        in: cardImage,
+        screenSize: syntheticSize,
+        backingScale: 1.0,
+        mode: .tight
+    ) else {
+        throw SmokeTestError.checkFailed("AutoTrimEngine.trim(.tight) returned nil")
+    }
+    guard abs(tightRect.minX - expectedCard.minX) <= 5,
+          abs(tightRect.minY - expectedCard.minY) <= 5,
+          abs(tightRect.width - expectedCard.width) <= 8,
+          abs(tightRect.height - expectedCard.height) <= 8 else {
+        throw SmokeTestError.checkFailed("AutoTrimEngine.trim(.tight) mismatch: \(tightRect)")
+    }
+    guard let paddedRect = AutoTrimEngine.trim(
+        selectionLocal: looseSelection,
+        in: cardImage,
+        screenSize: syntheticSize,
+        backingScale: 1.0,
+        mode: .padded(12)
+    ), paddedRect.width > tightRect.width + 16, paddedRect.height > tightRect.height + 16 else {
+        throw SmokeTestError.checkFailed("AutoTrimEngine.trim(.padded(12)) did not expand around tight bounds")
+    }
+    print("[PASS] AutoTrimEngine (tight=\(Int(tightRect.width))x\(Int(tightRect.height)), padded=\(Int(paddedRect.width))x\(Int(paddedRect.height)))")
+
+    // 4. MagneticSnapEngine (edge capture + Option bypass)
+    var snapEngine = MagneticSnapEngine(
+        screenBounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+        windowRectsLocal: [CGRect(x: 200, y: 150, width: 400, height: 300)]
+    )
+    let snapped = snapEngine.snapMoveRect(CGRect(x: 204, y: 147, width: 180, height: 120), bypass: false)
+    guard snapped.snappedX, snapped.snappedY,
+          abs(snapped.rect.minX - 200) < 0.5,
+          abs(snapped.rect.minY - 150) < 0.5,
+          snapped.guides.count == 2 else {
+        throw SmokeTestError.checkFailed("MagneticSnapEngine did not snap move rect as expected: \(snapped)")
+    }
+    let bypassed = snapEngine.snapMoveRect(CGRect(x: 204, y: 147, width: 180, height: 120), bypass: true)
+    guard !bypassed.didSnap, abs(bypassed.rect.minX - 204) < 0.5 else {
+        throw SmokeTestError.checkFailed("MagneticSnapEngine bypass failed")
+    }
+    print("[PASS] MagneticSnapEngine (snapped to (200,150) with \(snapped.guides.count) guides; bypass verified)")
+
+    // 5. PauseTimeline (pause/resume PTS monotonicity)
     var timeline = PauseTimeline()
     let t0 = CMTime(seconds: 100.0, preferredTimescale: 600)
     let t1 = CMTime(seconds: 101.5, preferredTimescale: 600)
@@ -118,7 +211,7 @@ private func runSmokeTests() async throws {
     }
     print(String(format: "[PASS] PauseTimeline (adjusted post-resume PTS=%.2fs, elapsed=%.2fs)", CMTimeGetSeconds(adj2), elapsed))
 
-    // 4. GifFrameEncoder (2-frame native ImageIO GIF)
+    // 6. GifFrameEncoder (2-frame native ImageIO GIF)
     let tempGifURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("snapcast-smoke-\(UUID().uuidString).gif")
     defer { try? FileManager.default.removeItem(at: tempGifURL) }
@@ -140,7 +233,7 @@ private func runSmokeTests() async throws {
     }
     print("[PASS] GifFrameEncoder (2-frame native ImageIO GIF verified: \(finalizedURL.lastPathComponent))")
 
-    // 5. VisionOCRService (render crisp text into CGImage and run Vision OCR)
+    // 7. VisionOCRService (render crisp text into CGImage and run Vision OCR)
     let textImage = try makeOCRTestImage(text: "SNAPCAST 2026", width: 640, height: 200)
     let ocrResult = try await VisionOCRService.recognizeText(in: textImage)
     let normalized = ocrResult.fullText.uppercased()
@@ -149,6 +242,38 @@ private func runSmokeTests() async throws {
     }
     print("[PASS] VisionOCRService (recognized: \"\(ocrResult.fullText.replacingOccurrences(of: "\n", with: " "))\")")
     print("[PASS] All SnapCast smoke tests succeeded.")
+}
+
+private func makeSyntheticCardImage(size: CGSize, cardRect: CGRect) throws -> CGImage {
+    let width = Int(size.width)
+    let height = Int(size.height)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw SmokeTestError.checkFailed("Failed to create synthetic card CGContext")
+    }
+    // Uniform soft canvas backdrop
+    ctx.setFillColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1.0)
+    ctx.fill(CGRect(origin: .zero, size: size))
+
+    // Distinct card interior + crisp border
+    ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    ctx.fill(cardRect)
+    ctx.setStrokeColor(red: 0.25, green: 0.35, blue: 0.55, alpha: 1.0)
+    ctx.setLineWidth(2.0)
+    ctx.stroke(cardRect.insetBy(dx: 1, dy: 1))
+
+    guard let image = ctx.makeImage() else {
+        throw SmokeTestError.checkFailed("Failed to make synthetic card CGImage")
+    }
+    return image
 }
 
 private func makeSolidImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {

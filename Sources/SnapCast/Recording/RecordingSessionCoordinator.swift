@@ -74,6 +74,7 @@ public final class RecordingSessionCoordinator {
     private var borderPanel: RecordingBorderPanel?
     private var controlBarPanel: RecordingControlBarPanel?
     private var activeEngine: ActiveEngine?
+    private var activeRecordingScreen: NSScreen?
     private var timerTask: Task<Void, Never>?
     private var isStopping: Bool = false
 
@@ -126,7 +127,7 @@ public final class RecordingSessionCoordinator {
 
         let settings = settingsProvider()
         let initialOptions = RecordingSelectionOptions(from: settings)
-        let windows = RecordingWindowSnapper.visibleWindows()
+        let windows = WindowInspector.visibleWindows()
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
 
@@ -181,23 +182,49 @@ public final class RecordingSessionCoordinator {
         controlBarPanel?.setStopping(true)
         stopElapsedTimer()
 
+        let recordingScreen = activeRecordingScreen ?? screenForCursor() ?? NSScreen.main
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.teardownActiveRecordingUI()
                 self.activeEngine = nil
+                self.activeRecordingScreen = nil
                 self.isStopping = false
                 self.onRecordingStateChanged(false)
             }
 
             do {
                 let result = try await engine.stop()
-                self.onExportCompleted(
-                    result.url,
-                    "录屏已保存：\(result.url.lastPathComponent)"
-                )
-                let preview = RecordingPreviewWindowController(
+                let settings = self.settingsProvider()
+                var copiedToPasteboard = false
+                if settings.autoCopyRecording {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    copiedToPasteboard = pasteboard.writeObjects([result.url as NSURL])
+                }
+
+                let toastMsg = copiedToPasteboard
+                    ? "录屏已保存并复制：\(result.url.lastPathComponent)"
+                    : "录屏已保存：\(result.url.lastPathComponent)"
+                self.onExportCompleted(result.url, toastMsg)
+
+                let quickCard = RecordingQuickOverlayController(
                     result: result,
+                    screen: recordingScreen,
+                    autoCopied: copiedToPasteboard,
+                    onExpandPreview: { [weak self] in
+                        let preview = RecordingPreviewWindowController(
+                            result: result,
+                            onFileDeleted: { [weak self] deletedURL in
+                                self?.onFileDeleted(deletedURL)
+                            },
+                            onShowToast: { [weak self] msg, style in
+                                self?.onShowToast(msg, style)
+                            }
+                        )
+                        preview.present()
+                    },
                     onFileDeleted: { [weak self] deletedURL in
                         self?.onFileDeleted(deletedURL)
                     },
@@ -205,7 +232,7 @@ public final class RecordingSessionCoordinator {
                         self?.onShowToast(msg, style)
                     }
                 )
-                preview.present()
+                quickCard.present()
             } catch {
                 self.onShowToast("结束录屏失败：\(error.localizedDescription)", .error)
             }
@@ -223,6 +250,7 @@ public final class RecordingSessionCoordinator {
             await engine.discard()
             self.teardownActiveRecordingUI()
             self.activeEngine = nil
+            self.activeRecordingScreen = nil
             self.isStopping = false
             self.onRecordingStateChanged(false)
             self.onShowToast("已放弃本次录制", .info)
@@ -332,6 +360,7 @@ public final class RecordingSessionCoordinator {
         controlBar.orderFrontRegardless()
         self.borderPanel = border
         self.controlBarPanel = controlBar
+        self.activeRecordingScreen = screen
 
         var excludedIDs = Set<CGWindowID>()
         if border.windowNumber > 0 {
@@ -399,6 +428,7 @@ public final class RecordingSessionCoordinator {
             } catch {
                 self.teardownActiveRecordingUI()
                 self.activeEngine = nil
+                self.activeRecordingScreen = nil
                 self.onRecordingStateChanged(false)
                 self.onShowToast("启动录屏失败：\(error.localizedDescription)", .error)
             }

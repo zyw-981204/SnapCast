@@ -3,9 +3,10 @@ import CoreGraphics
 import SnapCastCore
 import UniformTypeIdentifiers
 
-/// Orchestrates the full M1 screenshot lifecycle:
-/// display freezing, multi-display overlay panels, window snapping, vector annotation rendering,
-/// clipboard copy, PNG export, Pin-to-Screen floating windows, offline Vision OCR, and handoff to Recording.
+/// Orchestrates the full screenshot lifecycle:
+/// display freezing, multi-display overlays, 3-tier smart boundary detection,
+/// sub-30ms instant clipboard copy, PNG export, Pin-to-Screen, anchored offline Vision OCR,
+/// and seamless handoff to screen recording.
 @MainActor
 public final class ScreenshotSessionCoordinator {
     private let settingsProvider: @MainActor () -> SnapCastSettings
@@ -14,6 +15,7 @@ public final class ScreenshotSessionCoordinator {
 
     private var activePanels: [CGDirectDisplayID: ScreenshotOverlayPanel] = [:]
     private var activeViews: [CGDirectDisplayID: ScreenshotOverlayView] = [:]
+    private var activeBoundaryEngines: [CGDirectDisplayID: BoundarySessionEngine] = [:]
     private var captureTask: Task<Void, Never>?
     private var isSessionActive: Bool = false
 
@@ -27,7 +29,7 @@ public final class ScreenshotSessionCoordinator {
         self.onExportCompleted = onExportCompleted
     }
 
-    /// Freezes all online displays via ScreenCaptureKit and launches the Feishu-style screenshot overlay.
+    /// Freezes all online displays via ScreenCaptureKit and launches the minimalist Feishu-style overlay.
     public func startScreenshotSession() {
         if isSessionActive {
             cancelSession()
@@ -50,7 +52,7 @@ public final class ScreenshotSessionCoordinator {
         }
     }
 
-    /// Cancels any in-flight capture or dismisses all active screenshot overlay panels.
+    /// Cancels any in-flight capture or dismisses all active screenshot overlay panels and boundary engines.
     public func cancelSession() {
         captureTask?.cancel()
         captureTask = nil
@@ -66,17 +68,18 @@ public final class ScreenshotSessionCoordinator {
             initialRect: initialRect,
             settingsProvider: settingsProvider,
             onRequestOCR: { [weak self] pinnedImage in
-                self?.showOCRPanel(for: pinnedImage)
+                self?.showOCRPanel(for: pinnedImage, anchorRect: initialRect)
             },
             onExportCompleted: onExportCompleted
         )
         controller.showPin()
     }
 
-    /// Presents the floating offline Vision OCR result window for the provided `CGImage`.
-    public func showOCRPanel(for image: CGImage) {
+    /// Presents the sleek frameless `.hudWindow` offline Vision OCR popover anchored beside `anchorRect`.
+    public func showOCRPanel(for image: CGImage, anchorRect: CGRect? = nil) {
         let controller = OCRResultWindowController(
             image: image,
+            anchorRect: anchorRect,
             onExportCompleted: onExportCompleted
         )
         controller.showAndRecognize()
@@ -87,18 +90,35 @@ public final class ScreenshotSessionCoordinator {
     private func presentOverlays(captures: [FrozenDisplayCapture], windows: [WindowInfo]) {
         dismissAllOverlays()
 
+        let settings = settingsProvider()
+        let primaryHeight = WindowInspector.primaryScreenHeight()
         let mouseLocation = NSEvent.mouseLocation
         var primaryPanel: ScreenshotOverlayPanel?
 
         for capture in captures {
+            let engine = BoundarySessionEngine(
+                screenFrame: capture.screen.frame,
+                visibleFrame: capture.screen.visibleFrame,
+                primaryScreenHeight: primaryHeight,
+                backingScale: capture.backingScaleFactor,
+                frozenImage: capture.image,
+                windows: windows
+            )
+            engine.prepareAsync()
+
             let panel = ScreenshotOverlayPanel(screen: capture.screen, displayID: capture.displayID)
-            let overlayView = ScreenshotOverlayView(capture: capture, windows: windows)
+            let overlayView = ScreenshotOverlayView(
+                capture: capture,
+                boundaryEngine: engine,
+                showMagnifierOnHover: settings.showMagnifierOnHover
+            )
             overlayView.delegate = self
             panel.contentView = overlayView
-            panel.onEscapePressed = { [weak self] in
-                self?.cancelSession()
+            panel.onEscapePressed = { [weak overlayView] in
+                overlayView?.handleEscapeKey()
             }
 
+            activeBoundaryEngines[capture.displayID] = engine
             activePanels[capture.displayID] = panel
             activeViews[capture.displayID] = overlayView
 
@@ -129,20 +149,27 @@ public final class ScreenshotSessionCoordinator {
         }
         activePanels.removeAll()
         activeViews.removeAll()
+
+        for engine in activeBoundaryEngines.values {
+            engine.teardown()
+        }
+        activeBoundaryEngines.removeAll()
     }
 
     // MARK: - Export Helpers
 
     private func renderFinalImage(
-        from view: ScreenshotOverlayView,
+        baseImage: CGImage,
+        screenSize: CGSize,
+        backingScale: CGFloat,
         selectionRect: CGRect,
         annotations: [AnnotationItem]
     ) -> CGImage? {
         AnnotationRenderer.render(
-            baseImage: view.capture.image,
+            baseImage: baseImage,
             cropRectLocal: selectionRect,
-            screenSize: view.capture.screen.frame.size,
-            backingScale: view.capture.backingScaleFactor,
+            screenSize: screenSize,
+            backingScale: backingScale,
             annotations: annotations
         )
     }
@@ -182,9 +209,8 @@ public final class ScreenshotSessionCoordinator {
         do {
             let outputURL = try settings.makeOutputURL(prefix: "SnapCast", ext: "png")
             try pngData.write(to: outputURL, options: .atomic)
-            onExportCompleted(outputURL, "已保存截图: \(outputURL.lastPathComponent)")
+            onExportCompleted(outputURL, "已保存 \(outputURL.lastPathComponent)")
         } catch {
-            // Fall back to NSSavePanel so the user never loses their annotated screenshot.
             presentSavePanelFallback(pngData: pngData, settings: settings)
         }
     }
@@ -204,11 +230,16 @@ public final class ScreenshotSessionCoordinator {
             guard let self, response == .OK, let url = savePanel.url else { return }
             do {
                 try pngData.write(to: url, options: .atomic)
-                self.onExportCompleted(url, "已保存截图: \(url.lastPathComponent)")
+                self.onExportCompleted(url, "已保存 \(url.lastPathComponent)")
             } catch {
-                self.onExportCompleted(nil, "保存截图失败: \(error.localizedDescription)")
+                self.onExportCompleted(nil, "保存失败: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func playSubtleShutterIfEnabled() {
+        guard settingsProvider().soundEffectsEnabled else { return }
+        NSSound(named: NSSound.Name("Tink"))?.play()
     }
 }
 
@@ -229,8 +260,14 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         }
     }
 
+    public func overlayViewDidClearSelection(_ view: ScreenshotOverlayView) {
+        for otherView in activeViews.values {
+            otherView.setPassiveLockedElsewhere(false)
+        }
+    }
+
     public func overlayView(_ view: ScreenshotOverlayView, didCopyColorHex hex: String) {
-        onExportCompleted(nil, "已复制色值 \(hex)")
+        onExportCompleted(nil, "已复制 \(hex)")
     }
 
     public func overlayView(
@@ -238,16 +275,25 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         didRequestCopy selectionRect: CGRect,
         annotations: [AnnotationItem]
     ) {
-        let rendered = renderFinalImage(from: view, selectionRect: selectionRect, annotations: annotations)
+        // Capture immutable values and order out overlays FIRST for <30ms perceived finish!
+        let baseImage = view.capture.image
+        let screenSize = view.capture.screen.frame.size
         let scale = view.capture.backingScaleFactor
         cancelSession()
 
-        guard let image = rendered else {
+        guard let rendered = renderFinalImage(
+            baseImage: baseImage,
+            screenSize: screenSize,
+            backingScale: scale,
+            selectionRect: selectionRect,
+            annotations: annotations
+        ) else {
             onExportCompleted(nil, "截图渲染失败")
             return
         }
-        copyImageToPasteboard(image, backingScale: scale)
-        onExportCompleted(nil, "已复制截图到剪贴板")
+        copyImageToPasteboard(rendered, backingScale: scale)
+        playSubtleShutterIfEnabled()
+        onExportCompleted(nil, "已复制截图")
     }
 
     public func overlayView(
@@ -255,14 +301,23 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         didRequestSave selectionRect: CGRect,
         annotations: [AnnotationItem]
     ) {
-        let rendered = renderFinalImage(from: view, selectionRect: selectionRect, annotations: annotations)
+        let baseImage = view.capture.image
+        let screenSize = view.capture.screen.frame.size
+        let scale = view.capture.backingScaleFactor
         cancelSession()
 
-        guard let image = rendered else {
+        guard let rendered = renderFinalImage(
+            baseImage: baseImage,
+            screenSize: screenSize,
+            backingScale: scale,
+            selectionRect: selectionRect,
+            annotations: annotations
+        ) else {
             onExportCompleted(nil, "截图渲染失败")
             return
         }
-        saveImageToConfiguredDirectory(image)
+        playSubtleShutterIfEnabled()
+        saveImageToConfiguredDirectory(rendered)
     }
 
     public func overlayView(
@@ -270,19 +325,27 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         didRequestPin selectionRect: CGRect,
         annotations: [AnnotationItem]
     ) {
-        let rendered = renderFinalImage(from: view, selectionRect: selectionRect, annotations: annotations)
+        let baseImage = view.capture.image
+        let screenFrame = view.capture.screen.frame
+        let scale = view.capture.backingScaleFactor
         let globalRect = CoordinateMapper.screenLocalRectToAppKit(
             selectionRect,
-            screenFrame: view.capture.screen.frame
+            screenFrame: screenFrame
         )
         cancelSession()
 
-        guard let image = rendered else {
+        guard let rendered = renderFinalImage(
+            baseImage: baseImage,
+            screenSize: screenFrame.size,
+            backingScale: scale,
+            selectionRect: selectionRect,
+            annotations: annotations
+        ) else {
             onExportCompleted(nil, "贴图渲染失败")
             return
         }
-        showPinnedImage(image, initialRect: globalRect)
-        onExportCompleted(nil, "已贴图到屏幕")
+        showPinnedImage(rendered, initialRect: globalRect)
+        onExportCompleted(nil, "已贴图")
     }
 
     public func overlayView(
@@ -290,14 +353,26 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         didRequestOCR selectionRect: CGRect,
         annotations: [AnnotationItem]
     ) {
-        let rendered = renderFinalImage(from: view, selectionRect: selectionRect, annotations: annotations)
+        let baseImage = view.capture.image
+        let screenFrame = view.capture.screen.frame
+        let scale = view.capture.backingScaleFactor
+        let globalRect = CoordinateMapper.screenLocalRectToAppKit(
+            selectionRect,
+            screenFrame: screenFrame
+        )
         cancelSession()
 
-        guard let image = rendered else {
-            onExportCompleted(nil, "OCR 区域渲染失败")
+        guard let rendered = renderFinalImage(
+            baseImage: baseImage,
+            screenSize: screenFrame.size,
+            backingScale: scale,
+            selectionRect: selectionRect,
+            annotations: annotations
+        ) else {
+            onExportCompleted(nil, "OCR 渲染失败")
             return
         }
-        showOCRPanel(for: image)
+        showOCRPanel(for: rendered, anchorRect: globalRect)
     }
 
     public func overlayView(_ view: ScreenshotOverlayView, didRequestSwitchToRecord selectionRect: CGRect) {

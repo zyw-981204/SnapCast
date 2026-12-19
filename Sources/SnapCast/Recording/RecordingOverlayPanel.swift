@@ -3,6 +3,39 @@ import CoreGraphics
 import SnapCastCore
 import SwiftUI
 
+// MARK: - Shared Recording Glass Material
+
+struct RecordingVisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.wantsLayer = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = .active
+    }
+}
+
+private enum RecordingPalette {
+    static let accentBlue = Color(red: 0.20, green: 0.44, blue: 1.0)    // #3370FF
+    static let recordRed = Color(red: 0.96, green: 0.29, blue: 0.27)    // #F54A45
+    static let pausedAmber = Color(red: 1.0, green: 0.62, blue: 0.04)   // #FF9F0A
+
+    static let nsAccentBlue = NSColor(calibratedRed: 0.20, green: 0.44, blue: 1.0, alpha: 1.0)
+    static let nsRecordRed = NSColor(calibratedRed: 0.96, green: 0.29, blue: 0.27, alpha: 1.0)
+    static let nsPausedAmber = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.04, alpha: 0.96)
+    static let scrimAlpha: CGFloat = 0.36
+}
+
 // MARK: - Selection Options & Observable State
 
 public struct RecordingSelectionOptions: Sendable, Equatable {
@@ -33,63 +66,10 @@ public struct RecordingSelectionOptions: Sendable, Equatable {
 final class RecordingConfigBarState: ObservableObject {
     @Published var options: RecordingSelectionOptions
     @Published var isFullScreen: Bool = false
+    @Published var isSettingsPopoverOpen: Bool = false
 
     init(options: RecordingSelectionOptions) {
         self.options = options
-    }
-}
-
-// MARK: - Window Snapper (Self-Contained using SnapCastCore)
-
-enum RecordingWindowSnapper {
-    @MainActor
-    static func visibleWindows() -> [WindowInfo] {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 0
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-
-        var result: [WindowInfo] = []
-        result.reserveCapacity(rawList.count)
-
-        for entry in rawList {
-            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  pid != ownPID else {
-                continue
-            }
-            let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
-            guard layer == 0 else { continue }
-
-            let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
-            guard alpha > 0.01 else { continue }
-
-            guard let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
-                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  cgRect.width >= 32, cgRect.height >= 32 else {
-                continue
-            }
-
-            let windowID = (entry[kCGWindowNumber as String] as? CGWindowID) ?? 0
-            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
-            let title = (entry[kCGWindowName as String] as? String) ?? ""
-            let appKitFrame = CoordinateMapper.cgRectToAppKit(
-                cgRect,
-                primaryScreenHeight: primaryHeight
-            )
-
-            result.append(
-                WindowInfo(
-                    id: windowID,
-                    ownerName: ownerName,
-                    title: title,
-                    appKitFrame: appKitFrame,
-                    ownerPID: pid
-                )
-            )
-        }
-        return result
     }
 }
 
@@ -173,12 +153,12 @@ public final class RecordingOverlayPanel: NSPanel {
     public override var canBecomeMain: Bool { true }
 
     public override func cancelOperation(_ sender: Any?) {
-        onCancel?()
+        canvasView.handleEscape()
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.keyCode == 53 { // Esc
-            onCancel?()
+        if event.keyCode == 53 { // 2-stage Esc: clear selection first -> exit on 2nd Esc
+            canvasView.handleEscape()
             return true
         }
         if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
@@ -222,7 +202,7 @@ private final class RecordingSelectionCanvasView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     private var configBarHost: NSHostingView<RecordingFloatingConfigBar>?
-    private var hintBannerHost: NSHostingView<RecordingHintBanner>?
+    private var settingsPopoverHost: NSHostingView<RecordingGearPopoverView>?
 
     var onStart: ((CGRect) -> Void)?
     var onCancel: (() -> Void)?
@@ -272,6 +252,19 @@ private final class RecordingSelectionCanvasView: NSView {
         triggerStart()
     }
 
+    /// 2-stage Escape: close gear popover / clear active selection first, then exit on next Esc.
+    func handleEscape() {
+        if configState.isSettingsPopoverOpen {
+            closeSettingsPopover()
+            return
+        }
+        if hasSelection {
+            clearSelection()
+            return
+        }
+        onCancel?()
+    }
+
     func setSelection(_ rect: CGRect) {
         selectionRect = rect
         hoveredWindowLocalRect = nil
@@ -284,43 +277,30 @@ private final class RecordingSelectionCanvasView: NSView {
         selectionRect = nil
         dragMode = .none
         configState.isFullScreen = false
+        closeSettingsPopover()
         updateFloatingControls()
         needsDisplay = true
     }
 
-    private func setupSubViews() {
-        let hint = NSHostingView(
-            rootView: RecordingHintBanner(
-                onSelectFullScreen: { [weak self] in
-                    guard let self else { return }
-                    self.onSelectionBegan?()
-                    self.setSelection(self.bounds)
-                },
-                onCancel: { [weak self] in
-                    self?.onCancel?()
-                }
-            )
-        )
-        hint.layoutSubtreeIfNeeded()
-        let hintSize = hint.fittingSize
-        hint.frame = CGRect(
-            x: (bounds.width - hintSize.width) / 2,
-            y: bounds.height - hintSize.height - 36,
-            width: hintSize.width,
-            height: hintSize.height
-        )
-        addSubview(hint)
-        self.hintBannerHost = hint
+    private func closeSettingsPopover() {
+        configState.isSettingsPopoverOpen = false
+        settingsPopoverHost?.isHidden = true
+    }
 
+    private func toggleSettingsPopover() {
+        configState.isSettingsPopoverOpen.toggle()
+        updateSettingsPopoverLayout()
+    }
+
+    private func setupSubViews() {
         let bar = NSHostingView(
             rootView: RecordingFloatingConfigBar(
                 state: configState,
-                onSelectFullScreen: { [weak self] in
-                    guard let self else { return }
-                    self.setSelection(self.bounds)
-                },
                 onRequestMicrophone: { [weak self] in
                     self?.handleMicrophoneToggleRequest()
+                },
+                onToggleSettings: { [weak self] in
+                    self?.toggleSettingsPopover()
                 },
                 onStart: { [weak self] in
                     self?.triggerStart()
@@ -333,6 +313,25 @@ private final class RecordingSelectionCanvasView: NSView {
         bar.isHidden = true
         addSubview(bar)
         self.configBarHost = bar
+
+        let popover = NSHostingView(
+            rootView: RecordingGearPopoverView(
+                state: configState,
+                onToggleFullScreen: { [weak self] in
+                    guard let self else { return }
+                    if self.configState.isFullScreen {
+                        self.clearSelection()
+                    } else {
+                        self.onSelectionBegan?()
+                        self.setSelection(self.bounds)
+                        self.closeSettingsPopover()
+                    }
+                }
+            )
+        )
+        popover.isHidden = true
+        addSubview(popover)
+        self.settingsPopoverHost = popover
     }
 
     private func handleMicrophoneToggleRequest() {
@@ -348,7 +347,7 @@ private final class RecordingSelectionCanvasView: NSView {
                 self.configState.options.recordMicrophone = true
             } else {
                 self.configState.options.recordMicrophone = false
-                ToastHUD.shared.show("未获得麦克风权限，请在系统设置中允许 SnapCast 访问麦克风", style: .warning, duration: 3.2)
+                ToastHUD.shared.show("未获得麦克风权限，请在系统设置中允许访问", style: .warning, duration: 2.2)
                 PermissionManager.openMicrophoneSettings()
             }
         }
@@ -356,18 +355,18 @@ private final class RecordingSelectionCanvasView: NSView {
 
     private func triggerStart() {
         guard let rect = selectionRect, rect.width >= 8, rect.height >= 8 else { return }
+        closeSettingsPopover()
         onStart?(rect)
     }
 
     private func updateFloatingControls() {
-        guard let bar = configBarHost, let hint = hintBannerHost else { return }
+        guard let bar = configBarHost else { return }
         guard let rect = selectionRect, rect.width >= 12, rect.height >= 12 else {
             bar.isHidden = true
-            hint.isHidden = false
+            closeSettingsPopover()
             return
         }
 
-        hint.isHidden = true
         bar.isHidden = false
         bar.layoutSubtreeIfNeeded()
         let barSize = bar.fittingSize
@@ -376,9 +375,9 @@ private final class RecordingSelectionCanvasView: NSView {
         var x = rect.midX - barSize.width / 2
         x = max(margin, min(x, bounds.width - barSize.width - margin))
 
-        var y = rect.minY - barSize.height - 10
+        var y = rect.minY - barSize.height - 8
         if y < margin {
-            let aboveY = rect.maxY + 10
+            let aboveY = rect.maxY + 8
             if aboveY + barSize.height + margin <= bounds.height {
                 y = aboveY
             } else {
@@ -387,22 +386,50 @@ private final class RecordingSelectionCanvasView: NSView {
         }
 
         bar.frame = CGRect(origin: CGPoint(x: x, y: y), size: barSize)
+        updateSettingsPopoverLayout()
+    }
+
+    private func updateSettingsPopoverLayout() {
+        guard let popover = settingsPopoverHost, let bar = configBarHost else { return }
+        guard configState.isSettingsPopoverOpen, !bar.isHidden else {
+            popover.isHidden = true
+            return
+        }
+
+        popover.isHidden = false
+        popover.layoutSubtreeIfNeeded()
+        let popSize = popover.fittingSize
+        let margin: CGFloat = 12
+
+        // Anchor horizontally near the gear button (roughly 58% across the 36pt bar).
+        let anchorX = bar.frame.minX + bar.frame.width * 0.58
+        var x = anchorX - popSize.width / 2
+        x = max(margin, min(x, bounds.width - popSize.width - margin))
+
+        // Prefer opening below the bar; flip above if tight near screen bottom.
+        var y = bar.frame.minY - popSize.height - 4
+        if y < margin {
+            y = min(bounds.height - popSize.height - margin, bar.frame.maxY + 4)
+        }
+
+        popover.frame = CGRect(origin: CGPoint(x: x, y: y), size: popSize)
     }
 
     // MARK: - Keyboard & Mouse Events
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 53: // Esc
-            onCancel?()
+        case 53: // 2-stage Esc
+            handleEscape()
         case 36, 76: // Return / Enter
-            if selectionRect != nil {
+            if hasSelection {
                 triggerStart()
             } else {
+                onSelectionBegan?()
                 setSelection(bounds)
             }
         case 49: // Space -> quick select full screen if nothing selected, or start
-            if selectionRect == nil {
+            if !hasSelection {
                 onSelectionBegan?()
                 setSelection(bounds)
             } else {
@@ -411,6 +438,10 @@ private final class RecordingSelectionCanvasView: NSView {
         default:
             super.keyDown(with: event)
         }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        handleEscape()
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -447,11 +478,15 @@ private final class RecordingSelectionCanvasView: NSView {
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
 
+        if let popover = settingsPopoverHost, !popover.isHidden, popover.frame.contains(point) {
+            return
+        }
         if let bar = configBarHost, !bar.isHidden, bar.frame.contains(point) {
             return
         }
-        if let hint = hintBannerHost, !hint.isHidden, hint.frame.contains(point) {
-            return
+
+        if configState.isSettingsPopoverOpen {
+            closeSettingsPopover()
         }
 
         onSelectionBegan?()
@@ -471,7 +506,7 @@ private final class RecordingSelectionCanvasView: NSView {
         dragMode = .creating(origin: point)
         selectionRect = CGRect(origin: point, size: .zero)
         configBarHost?.isHidden = true
-        hintBannerHost?.isHidden = true
+        closeSettingsPopover()
         needsDisplay = true
     }
 
@@ -534,7 +569,7 @@ private final class RecordingSelectionCanvasView: NSView {
 
         let activeRect = selectionRect ?? hoveredWindowLocalRect
 
-        // Dimmed backdrop with crisp cutout for the active selection/hover area.
+        // Clean light scrim matching Feishu screenshot overlay.
         ctx.saveGState()
         let scrimPath = CGMutablePath()
         scrimPath.addRect(bounds)
@@ -542,7 +577,7 @@ private final class RecordingSelectionCanvasView: NSView {
             scrimPath.addRect(cutout)
         }
         ctx.addPath(scrimPath)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.42).cgColor)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(RecordingPalette.scrimAlpha).cgColor)
         ctx.fillPath(using: .evenOdd)
         ctx.restoreGState()
 
@@ -558,21 +593,16 @@ private final class RecordingSelectionCanvasView: NSView {
 
     private func drawSelectionBorder(_ rect: CGRect, in ctx: CGContext, isConfirmed: Bool) {
         ctx.saveGState()
-        let strokeColor = isConfirmed
-            ? NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.34, alpha: 1.0)
-            : NSColor(calibratedRed: 0.25, green: 0.62, blue: 1.0, alpha: 0.95)
+        let strokeColor = isConfirmed ? RecordingPalette.nsRecordRed : RecordingPalette.nsAccentBlue
         ctx.setStrokeColor(strokeColor.cgColor)
         ctx.setLineWidth(2.0)
-        if !isConfirmed {
-            ctx.setLineDash(phase: 0, lengths: [6, 4])
-        }
         ctx.stroke(rect.insetBy(dx: 0.5, dy: 0.5))
         ctx.restoreGState()
     }
 
     private func drawResizeHandles(for rect: CGRect, in ctx: CGContext) {
         ctx.saveGState()
-        let handleRadius: CGFloat = 4.0
+        let handleRadius: CGFloat = 3.5
         for handle in ResizeHandle.allCases {
             let center = point(for: handle, in: rect)
             let handleRect = CGRect(
@@ -583,7 +613,7 @@ private final class RecordingSelectionCanvasView: NSView {
             )
             ctx.setFillColor(NSColor.white.cgColor)
             ctx.fillEllipse(in: handleRect)
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.34, alpha: 1.0).cgColor)
+            ctx.setStrokeColor(RecordingPalette.nsRecordRed.cgColor)
             ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: handleRect)
         }
@@ -594,13 +624,13 @@ private final class RecordingSelectionCanvasView: NSView {
         let dims = CoordinateMapper.evenDimensions(for: rect.size, scale: screen.backingScaleFactor)
         let label = "\(dims.width) × \(dims.height)"
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95)
         ]
         let text = NSAttributedString(string: label, attributes: attrs)
         let textSize = text.size()
         let padX: CGFloat = 8
-        let padY: CGFloat = 4
+        let padY: CGFloat = 3.5
         let badgeSize = CGSize(width: textSize.width + padX * 2, height: textSize.height + padY * 2)
 
         var originX = rect.minX
@@ -611,9 +641,12 @@ private final class RecordingSelectionCanvasView: NSView {
         originX = max(6, min(originX, bounds.width - badgeSize.width - 6))
 
         let badgeRect = CGRect(origin: CGPoint(x: originX, y: originY), size: badgeSize)
-        let path = NSBezierPath(roundedRect: badgeRect, xRadius: 5, yRadius: 5)
-        NSColor(calibratedWhite: 0.10, alpha: 0.86).setFill()
+        let path = NSBezierPath(roundedRect: badgeRect, xRadius: badgeSize.height / 2, yRadius: badgeSize.height / 2)
+        NSColor(calibratedWhite: 0.12, alpha: 0.78).setFill()
         path.fill()
+        NSColor.white.withAlphaComponent(0.16).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
 
         text.draw(at: CGPoint(x: badgeRect.minX + padX, y: badgeRect.minY + padY))
     }
@@ -688,6 +721,10 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 
     private func updateCursor(at point: CGPoint) {
+        if let popover = settingsPopoverHost, !popover.isHidden, popover.frame.contains(point) {
+            NSCursor.arrow.set()
+            return
+        }
         if let bar = configBarHost, !bar.isHidden, bar.frame.contains(point) {
             NSCursor.arrow.set()
             return
@@ -713,80 +750,18 @@ private final class RecordingSelectionCanvasView: NSView {
     }
 }
 
-// MARK: - SwiftUI Floating Pre-Record Config Bar & Hint Banner
-
-private struct RecordingHintBanner: View {
-    let onSelectFullScreen: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Color(red: 0.96, green: 0.28, blue: 0.34))
-                    .frame(width: 8, height: 8)
-                Text("拖拽选择录屏区域，或点击窗口吸附")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white)
-            }
-
-            Divider()
-                .frame(height: 14)
-                .background(Color.white.opacity(0.2))
-
-            Button("全屏录制") {
-                onSelectFullScreen()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-            Button("取消 (Esc)") {
-                onCancel()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(0.75))
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.92)))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                )
-        )
-        .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
-        .padding(8)
-    }
-}
+// MARK: - 36pt Icon-Only Glass Pre-Record Pill & Anchored Settings Popover
 
 private struct RecordingFloatingConfigBar: View {
     @ObservedObject var state: RecordingConfigBarState
-    let onSelectFullScreen: () -> Void
     let onRequestMicrophone: () -> Void
+    let onToggleSettings: () -> Void
     let onStart: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            // Full screen quick action
-            BarIconToggle(
-                icon: "rectangle.inset.filled",
-                label: "全屏",
-                isOn: state.isFullScreen,
-                isDisabled: false,
-                action: onSelectFullScreen
-            )
-
-            divider
-
-            // Format Switcher (MP4 / GIF)
+        HStack(spacing: 6) {
+            // Compact MP4 / GIF segmented pill
             HStack(spacing: 2) {
                 ForEach(RecordingFormat.allCases, id: \.self) { fmt in
                     let selected = state.options.format == fmt
@@ -796,168 +771,221 @@ private struct RecordingFloatingConfigBar: View {
                         Text(fmt == .mp4 ? "MP4" : "GIF")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(selected ? .white : .white.opacity(0.68))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(selected ? Color(red: 0.23, green: 0.52, blue: 1.0) : Color.clear)
+                                Capsule(style: .continuous)
+                                    .fill(selected ? RecordingPalette.accentBlue : Color.clear)
                             )
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Color.white.opacity(0.10), in: Capsule(style: .continuous))
 
-            divider
+            pillDivider
 
-            // System Audio Toggle
-            BarIconToggle(
-                icon: state.options.recordSystemAudio ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                label: "系统声",
-                isOn: state.options.format == .mp4 && state.options.recordSystemAudio,
-                isDisabled: state.options.format != .mp4
+            // System Audio icon toggle
+            PillIconButton(
+                symbol: state.options.recordSystemAudio ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                isActive: state.options.format == .mp4 && state.options.recordSystemAudio,
+                isDisabled: state.options.format != .mp4,
+                helpText: state.options.format == .mp4 ? "系统声音" : "GIF 不包含音频"
             ) {
                 state.options.recordSystemAudio.toggle()
             }
 
-            // Microphone Toggle
-            BarIconToggle(
-                icon: state.options.recordMicrophone ? "mic.fill" : "mic.slash.fill",
-                label: "麦克风",
-                isOn: state.options.format == .mp4 && state.options.recordMicrophone,
+            // Microphone icon toggle
+            PillIconButton(
+                symbol: state.options.recordMicrophone ? "mic.fill" : "mic.slash.fill",
+                isActive: state.options.format == .mp4 && state.options.recordMicrophone,
                 isDisabled: state.options.format != .mp4,
+                helpText: state.options.format == .mp4 ? "麦克风" : "GIF 不包含音频",
                 action: onRequestMicrophone
             )
 
-            // Cursor Toggle
-            BarIconToggle(
-                icon: "cursorarrow",
-                label: "光标",
-                isOn: state.options.showCursor,
-                isDisabled: false
-            ) {
-                state.options.showCursor.toggle()
-            }
+            // Settings Gear popover toggle (FPS / Cursor / Countdown / Fullscreen)
+            PillIconButton(
+                symbol: "gearshape",
+                isActive: state.isSettingsPopoverOpen,
+                isDisabled: false,
+                helpText: "录屏选项（帧率 / 光标 / 倒计时）",
+                action: onToggleSettings
+            )
 
-            // FPS Selector
-            Menu {
-                if state.options.format == .mp4 {
-                    Button("30 FPS（流畅省空间）") { state.options.mp4FPS = 30 }
-                    Button("60 FPS（高帧率丝滑）") { state.options.mp4FPS = 60 }
-                } else {
-                    Button("10 FPS（更小体积）") { state.options.gifFPS = 10 }
-                    Button("12 FPS（推荐平衡）") { state.options.gifFPS = 12 }
-                    Button("15 FPS（更流畅）") { state.options.gifFPS = 15 }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Text("\(state.options.activeFPS)fps")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                }
-                .foregroundStyle(.white.opacity(0.92))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            pillDivider
 
-            // 3s Countdown Toggle
-            BarIconToggle(
-                icon: "timer",
-                label: "3s",
-                isOn: state.options.countdownEnabled,
-                isDisabled: false
-            ) {
-                state.options.countdownEnabled.toggle()
-            }
-
-            divider
-
-            // Cancel
+            // Cancel icon
             Button(action: onCancel) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.76))
                     .frame(width: 26, height: 26)
                     .background(Color.white.opacity(0.08), in: Circle())
             }
             .buttonStyle(.plain)
             .help("取消 (Esc)")
 
-            // Start Recording Primary CTA
+            // Compact Red Record pill
             Button(action: onStart) {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(.white)
-                        .frame(width: 7, height: 7)
-                    Text("开始录制")
-                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 8, height: 8)
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Color(red: 0.93, green: 0.24, blue: 0.30),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
+                .frame(width: 36, height: 26)
+                .background(RecordingPalette.recordRed, in: Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
             .help("开始录制 (Enter)")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 8)
+        .frame(height: 36)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.94)))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                )
+            RecordingVisualEffectBackground()
+                .clipShape(Capsule(style: .continuous))
         )
-        .shadow(color: .black.opacity(0.38), radius: 16, x: 0, y: 8)
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 5)
         .padding(6)
     }
 
-    private var divider: some View {
+    private var pillDivider: some View {
         Rectangle()
             .fill(Color.white.opacity(0.16))
-            .frame(width: 1, height: 18)
+            .frame(width: 1, height: 16)
     }
 }
 
-private struct BarIconToggle: View {
-    let icon: String
-    let label: String
-    let isOn: Bool
+private struct PillIconButton: View {
+    let symbol: String
+    let isActive: Bool
     let isDisabled: Bool
+    let helpText: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(label)
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(
-                isDisabled
-                    ? .white.opacity(0.28)
-                    : (isOn ? .white : .white.opacity(0.70))
-            )
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isOn && !isDisabled ? Color.white.opacity(0.18) : Color.clear)
-            )
+            Image(systemName: symbol)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(
+                    isDisabled
+                        ? Color.white.opacity(0.28)
+                        : (isActive ? Color.white : Color.white.opacity(0.76))
+                )
+                .frame(width: 26, height: 26)
+                .background(
+                    Circle()
+                        .fill(isActive && !isDisabled ? RecordingPalette.accentBlue.opacity(0.85) : Color.clear)
+                )
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .help(helpText)
+    }
+}
+
+private struct RecordingGearPopoverView: View {
+    @ObservedObject var state: RecordingConfigBarState
+    let onToggleFullScreen: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // FPS selector
+            HStack {
+                Text("帧率")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.82))
+                Spacer()
+                HStack(spacing: 3) {
+                    if state.options.format == .mp4 {
+                        fpsChip(label: "30", isSelected: state.options.mp4FPS == 30) {
+                            state.options.mp4FPS = 30
+                        }
+                        fpsChip(label: "60", isSelected: state.options.mp4FPS == 60) {
+                            state.options.mp4FPS = 60
+                        }
+                    } else {
+                        fpsChip(label: "10", isSelected: state.options.gifFPS == 10) {
+                            state.options.gifFPS = 10
+                        }
+                        fpsChip(label: "12", isSelected: state.options.gifFPS == 12) {
+                            state.options.gifFPS = 12
+                        }
+                        fpsChip(label: "15", isSelected: state.options.gifFPS == 15) {
+                            state.options.gifFPS = 15
+                        }
+                    }
+                }
+            }
+
+            Divider()
+                .background(Color.white.opacity(0.14))
+
+            Toggle("显示鼠标光标", isOn: $state.options.showCursor)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.92))
+
+            Toggle("3 秒倒计时", isOn: $state.options.countdownEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.92))
+
+            Divider()
+                .background(Color.white.opacity(0.14))
+
+            Button(action: onToggleFullScreen) {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.inset.filled")
+                        .font(.system(size: 11))
+                    Text(state.isFullScreen ? "取消全屏选区" : "切换为全屏录制")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                    Text("Space")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .frame(width: 204)
+        .background(
+            RecordingVisualEffectBackground()
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
+        .padding(6)
+    }
+
+    private func fpsChip(label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("\(label)fps")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(isSelected ? .white : .white.opacity(0.70))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isSelected ? RecordingPalette.accentBlue : Color.white.opacity(0.10))
+                )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -970,7 +998,7 @@ public final class RecordingCountdownPanel: NSPanel {
     public var onCancel: (() -> Void)?
 
     public init(centerGlobalPoint: CGPoint) {
-        let size = CGSize(width: 140, height: 140)
+        let size = CGSize(width: 132, height: 132)
         let frame = CGRect(
             x: centerGlobalPoint.x - size.width / 2,
             y: centerGlobalPoint.y - size.height / 2,
@@ -1008,21 +1036,21 @@ private struct CountdownBadgeView: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.08, alpha: 0.84)))
+            RecordingVisualEffectBackground()
+                .clipShape(Circle())
                 .overlay(
                     Circle()
-                        .strokeBorder(Color(red: 0.96, green: 0.28, blue: 0.34), lineWidth: 3)
+                        .strokeBorder(RecordingPalette.recordRed, lineWidth: 2.5)
                 )
-                .frame(width: 112, height: 112)
-                .shadow(color: .black.opacity(0.42), radius: 18, x: 0, y: 6)
+                .frame(width: 104, height: 104)
+                .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 5)
 
             Text("\(model.count)")
-                .font(.system(size: 54, weight: .bold, design: .rounded))
+                .font(.system(size: 50, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .contentTransition(.numericText())
         }
-        .frame(width: 140, height: 140)
+        .frame(width: 132, height: 132)
     }
 }
 
@@ -1033,7 +1061,7 @@ public final class RecordingBorderPanel: NSPanel {
     private let borderView: RecordingBorderFrameView
 
     public init(captureGlobalRect: CGRect, on screen: NSScreen) {
-        let outwardPadding: CGFloat = 4
+        let outwardPadding: CGFloat = 3
         let expanded = captureGlobalRect.insetBy(dx: -outwardPadding, dy: -outwardPadding)
         let frame = expanded.intersection(screen.frame)
         let safeFrame = frame.isNull || frame.width < 10 || frame.height < 10
@@ -1074,15 +1102,15 @@ private final class RecordingBorderFrameView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
 
-        let strokeWidth: CGFloat = 2.5
+        let strokeWidth: CGFloat = 2.0
         let insetRect = bounds.insetBy(dx: strokeWidth / 2, dy: strokeWidth / 2)
 
         ctx.saveGState()
         if isPaused {
-            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.70, blue: 0.16, alpha: 0.96).cgColor)
-            ctx.setLineDash(phase: 0, lengths: [8, 5])
+            ctx.setStrokeColor(RecordingPalette.nsPausedAmber.cgColor)
+            ctx.setLineDash(phase: 0, lengths: [7, 5])
         } else {
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.96, green: 0.25, blue: 0.30, alpha: 0.96).cgColor)
+            ctx.setStrokeColor(RecordingPalette.nsRecordRed.cgColor)
         }
         ctx.setLineWidth(strokeWidth)
         ctx.stroke(insetRect)
@@ -1090,7 +1118,7 @@ private final class RecordingBorderFrameView: NSView {
     }
 }
 
-// MARK: - Active Recording Floating Control Bar Panel (Excluded from Capture!)
+// MARK: - Active Recording 32pt Frosted Control Bar Panel (Excluded from Capture!)
 
 @MainActor
 final class RecordingControlBarModel: ObservableObject {
@@ -1098,6 +1126,37 @@ final class RecordingControlBarModel: ObservableObject {
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var format: RecordingFormat = .mp4
     @Published var isStopping: Bool = false
+    @Published var isHovering: Bool = false
+}
+
+/// AppKit hover tracker that reliably detects cursor entry even on a non-activating panel while another app is active.
+@MainActor
+private final class HoverTrackingContainerView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
 }
 
 @MainActor
@@ -1116,33 +1175,24 @@ public final class RecordingControlBarPanel: NSPanel {
         model.format = format
         self.model = model
 
-        let hosting = NSHostingView(
-            rootView: RecordingControlBarView(
-                model: model,
-                onTogglePause: onTogglePause,
-                onStop: onStop,
-                onDiscard: onDiscard
-            )
-        )
-        hosting.layoutSubtreeIfNeeded()
-        let barSize = hosting.fittingSize
-
+        // Reserve transparent horizontal room so hover-revealed Discard animates smoothly without clipping.
+        let panelSize = CGSize(width: 248, height: 48)
         let visible = screen.visibleFrame
         let margin: CGFloat = 12
-        var x = captureGlobalRect.midX - barSize.width / 2
-        x = max(visible.minX + margin, min(x, visible.maxX - barSize.width - margin))
+        var x = captureGlobalRect.midX - panelSize.width / 2
+        x = max(visible.minX + margin, min(x, visible.maxX - panelSize.width - margin))
 
-        var y = captureGlobalRect.minY - barSize.height - 10
+        var y = captureGlobalRect.minY - panelSize.height - 6
         if y < visible.minY + margin {
-            let aboveY = captureGlobalRect.maxY + 10
-            if aboveY + barSize.height + margin <= visible.maxY {
+            let aboveY = captureGlobalRect.maxY + 6
+            if aboveY + panelSize.height + margin <= visible.maxY {
                 y = aboveY
             } else {
-                y = visible.maxY - barSize.height - 14
+                y = visible.maxY - panelSize.height - 12
             }
         }
 
-        let frame = CGRect(origin: CGPoint(x: x, y: y), size: barSize)
+        let frame = CGRect(origin: CGPoint(x: x, y: y), size: panelSize)
 
         super.init(
             contentRect: frame,
@@ -1158,7 +1208,26 @@ public final class RecordingControlBarPanel: NSPanel {
         isMovableByWindowBackground = true
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        contentView = hosting
+
+        let container = HoverTrackingContainerView(frame: CGRect(origin: .zero, size: panelSize))
+        container.onHoverChanged = { [weak model] hovering in
+            withAnimation(.easeOut(duration: 0.16)) {
+                model?.isHovering = hovering
+            }
+        }
+
+        let hosting = NSHostingView(
+            rootView: RecordingControlBarView(
+                model: model,
+                onTogglePause: onTogglePause,
+                onStop: onStop,
+                onDiscard: onDiscard
+            )
+        )
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
+        contentView = container
     }
 
     public func update(elapsedSeconds: TimeInterval, isPaused: Bool) {
@@ -1177,6 +1246,8 @@ private struct RecordingControlBarView: View {
     let onStop: () -> Void
     let onDiscard: () -> Void
 
+    @State private var pulseDimmed = false
+
     private var formattedTime: String {
         let total = max(0, Int(model.elapsedSeconds.rounded(.down)))
         let hours = total / 3600
@@ -1189,98 +1260,89 @@ private struct RecordingControlBarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            // Recording status indicator dot
+        HStack(spacing: 7) {
+            // Pulsing red recording indicator dot (steady amber when paused)
             Circle()
-                .fill(model.isPaused
-                      ? Color(red: 1.0, green: 0.72, blue: 0.18)
-                      : Color(red: 0.98, green: 0.24, blue: 0.30))
-                .frame(width: 9, height: 9)
-                .shadow(
-                    color: (model.isPaused ? Color.orange : Color.red).opacity(0.65),
-                    radius: 4
-                )
+                .fill(model.isPaused ? RecordingPalette.pausedAmber : RecordingPalette.recordRed)
+                .frame(width: 8, height: 8)
+                .opacity(model.isPaused ? 1.0 : (pulseDimmed ? 0.35 : 1.0))
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
+                        pulseDimmed = true
+                    }
+                }
 
-            // Elapsed time
+            // Monospaced elapsed timer
             Text(formattedTime)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white)
-                .frame(minWidth: 46, alignment: .leading)
-
-            // Format badge
-            Text(model.format == .mp4 ? "MP4" : "GIF")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.white.opacity(0.14), in: Capsule())
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.95))
+                .fixedSize()
 
             Rectangle()
-                .fill(Color.white.opacity(0.16))
-                .frame(width: 1, height: 16)
+                .fill(Color.white.opacity(0.18))
+                .frame(width: 1, height: 14)
 
-            // Pause / Resume toggle
+            // Pause / Resume icon button
             Button(action: onTogglePause) {
-                HStack(spacing: 4) {
-                    Image(systemName: model.isPaused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 11, weight: .bold))
-                    Text(model.isPaused ? "继续" : "暂停")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    Color.white.opacity(model.isPaused ? 0.24 : 0.12),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
+                Image(systemName: model.isPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(model.isPaused ? 0.24 : 0.12))
+                    )
             }
             .buttonStyle(.plain)
             .disabled(model.isStopping)
+            .help(model.isPaused ? "继续录制" : "暂停录制")
 
-            // Stop button
+            // Stop icon button
             Button(action: onStop) {
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(.white)
-                        .frame(width: 9, height: 9)
-                    Text(model.isStopping ? "保存中..." : "停止")
-                        .font(.system(size: 12, weight: .semibold))
+                ZStack {
+                    Circle()
+                        .fill(RecordingPalette.recordRed)
+                        .frame(width: 22, height: 22)
+                    if model.isStopping {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        RoundedRectangle(cornerRadius: 1.8, style: .continuous)
+                            .fill(.white)
+                            .frame(width: 7.5, height: 7.5)
+                    }
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Color(red: 0.93, green: 0.24, blue: 0.30),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
             }
             .buttonStyle(.plain)
             .disabled(model.isStopping)
+            .help("停止录制")
 
-            // Discard button
-            Button(action: onDiscard) {
-                Image(systemName: "trash")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .frame(width: 26, height: 26)
-                    .background(Color.white.opacity(0.08), in: Circle())
+            // Hover-revealed Discard action
+            if model.isHovering && !model.isStopping {
+                Button(action: onDiscard) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("放弃本次录制")
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
-            .buttonStyle(.plain)
-            .disabled(model.isStopping)
-            .help("放弃本次录制")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .frame(height: 32)
         .background(
-            Capsule(style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.94)))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                )
+            RecordingVisualEffectBackground()
+                .clipShape(Capsule(style: .continuous))
         )
-        .shadow(color: .black.opacity(0.42), radius: 14, x: 0, y: 6)
-        .padding(8)
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.30), radius: 10, x: 0, y: 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 }

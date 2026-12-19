@@ -2,27 +2,55 @@ import AppKit
 import CoreGraphics
 import SnapCastCore
 
-/// Floating pixel magnifier loupe that tracks the cursor during screenshot selection,
-/// displaying 8x nearest-neighbor zoomed pixels, a center crosshair, logical coordinates,
-/// and RGB / Hex color readouts.
+/// Compact `112×128pt` floating pixel magnifier loupe with 8× nearest-neighbor zoom,
+/// frosted `.hudWindow` glass footer (`34pt`), two-line coordinate & color readout
+/// (`Shift` toggles `#HEX` ↔ `RGB`, `C` copies), and smart screen/badge avoidance.
 @MainActor
 public final class MagnifierView: NSView {
-    private let gridCols: Int = 17
-    private let gridRows: Int = 13
+    private let loupeWidth: CGFloat = 112.0
+    private let loupeHeight: CGFloat = 128.0
+    private let footerHeight: CGFloat = 34.0
     private let zoomFactor: CGFloat = 8.0
-    private let footerHeight: CGFloat = 58.0
+    private let gridCols: Int = 15
+    private let gridRows: Int = 13
 
     private let sourceImage: CGImage
     private let screenSize: CGSize
     private let backingScale: CGFloat
+
+    private let clippedContainer = NSView()
+    private let pixelCanvasView: MagnifierPixelCanvasView
+    private let footerGlassView = NSVisualEffectView()
+    private let footerTintView = NSView()
+    private let footerReadoutView: MagnifierFooterView
 
     private var cursorLocalPoint: CGPoint = .zero
     private var sampledColor: RGBAColor = RGBAColor(r: 0, g: 0, b: 0, a: 1)
     private var copiedFeedbackText: String?
     private var feedbackClearTask: Task<Void, Never>?
 
+    /// Toggled by holding/pressing `Shift` to switch between `#RRGGBB` and `R, G, B`.
+    public var showRGBFormat: Bool = false {
+        didSet {
+            if oldValue != showRGBFormat {
+                syncFooter()
+            }
+        }
+    }
+
     public var currentHexString: String {
         sampledColor.hexString
+    }
+
+    public var currentRGBString: String {
+        let r = Int((sampledColor.r * 255).rounded())
+        let g = Int((sampledColor.g * 255).rounded())
+        let b = Int((sampledColor.b * 255).rounded())
+        return "rgb(\(r), \(g), \(b))"
+    }
+
+    public var currentFormattedColorString: String {
+        showRGBFormat ? currentRGBString : currentHexString
     }
 
     public var currentColor: RGBAColor {
@@ -30,22 +58,69 @@ public final class MagnifierView: NSView {
     }
 
     public var preferredSize: CGSize {
-        CGSize(
-            width: CGFloat(gridCols) * zoomFactor,
-            height: CGFloat(gridRows) * zoomFactor + footerHeight
-        )
+        CGSize(width: loupeWidth, height: loupeHeight)
     }
 
     public init(sourceImage: CGImage, screenSize: CGSize, backingScale: CGFloat) {
         self.sourceImage = sourceImage
         self.screenSize = screenSize
         self.backingScale = max(backingScale, 1.0)
-        super.init(frame: CGRect(origin: .zero, size: CGSize(width: 136, height: 162)))
+        self.pixelCanvasView = MagnifierPixelCanvasView(
+            sourceImage: sourceImage,
+            screenSize: screenSize,
+            backingScale: max(backingScale, 1.0),
+            zoomFactor: zoomFactor,
+            gridCols: gridCols,
+            gridRows: gridRows
+        )
+        self.footerReadoutView = MagnifierFooterView()
+
+        super.init(frame: CGRect(x: 0, y: 0, width: loupeWidth, height: loupeHeight))
+
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.masksToBounds = true
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.34
+        layer?.shadowRadius = 10
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        clippedContainer.frame = bounds
+        clippedContainer.autoresizingMask = [.width, .height]
+        clippedContainer.wantsLayer = true
+        clippedContainer.layer?.cornerRadius = 10
+        clippedContainer.layer?.cornerCurve = .continuous
+        clippedContainer.layer?.masksToBounds = true
+        clippedContainer.layer?.borderWidth = 0.75
+        clippedContainer.layer?.borderColor = SnapCastPalette.hairlineBorder.cgColor
+
+        pixelCanvasView.frame = CGRect(
+            x: 0,
+            y: footerHeight,
+            width: loupeWidth,
+            height: loupeHeight - footerHeight
+        )
+        clippedContainer.addSubview(pixelCanvasView)
+
+        footerGlassView.frame = CGRect(x: 0, y: 0, width: loupeWidth, height: footerHeight)
+        footerGlassView.material = .hudWindow
+        footerGlassView.blendingMode = .behindWindow
+        footerGlassView.state = .active
+        footerGlassView.appearance = NSAppearance(named: .darkAqua)
+        footerGlassView.wantsLayer = true
+
+        footerTintView.frame = footerGlassView.bounds
+        footerTintView.autoresizingMask = [.width, .height]
+        footerTintView.wantsLayer = true
+        footerTintView.layer?.backgroundColor = SnapCastPalette.glassTint.cgColor
+        footerGlassView.addSubview(footerTintView)
+
+        footerReadoutView.frame = footerGlassView.bounds
+        footerReadoutView.autoresizingMask = [.width, .height]
+        footerGlassView.addSubview(footerReadoutView)
+
+        clippedContainer.addSubview(footerGlassView)
+        addSubview(clippedContainer)
+
         isHidden = true
     }
 
@@ -57,12 +132,30 @@ public final class MagnifierView: NSView {
     public override var isOpaque: Bool { false }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        // Never intercept mouse events from the underlying overlay view.
-        return nil
+        nil
     }
 
-    /// Updates cursor sampling position and repositions the loupe inside `containerBounds`.
-    public func update(cursorLocalPoint: CGPoint, containerBounds: CGRect) {
+    public override func layout() {
+        super.layout()
+        layer?.shadowPath = CGPath(
+            roundedRect: bounds,
+            cornerWidth: 10,
+            cornerHeight: 10,
+            transform: nil
+        )
+    }
+
+    public func toggleColorFormat() {
+        showRGBFormat.toggle()
+    }
+
+    /// Updates cursor sampling position and places the compact loupe cleanly away from both
+    /// screen edges and any active UI rects (such as the `W × H` pill badge).
+    public func update(
+        cursorLocalPoint: CGPoint,
+        containerBounds: CGRect,
+        avoidRects: [CGRect] = []
+    ) {
         self.cursorLocalPoint = cursorLocalPoint
         let samplePoint = CGPoint(
             x: min(max(cursorLocalPoint.x, 0), max(0, screenSize.width - 0.5)),
@@ -78,67 +171,141 @@ public final class MagnifierView: NSView {
         }
 
         let size = preferredSize
-        let cursorOffset: CGFloat = 20
-        let edgePadding: CGFloat = 10
+        let offset: CGFloat = 18
+        let pad: CGFloat = 10
+        let safeBounds = containerBounds.insetBy(dx: pad, dy: pad)
 
-        var originX = cursorLocalPoint.x + cursorOffset
-        var originY = cursorLocalPoint.y - size.height - cursorOffset
+        // Preferred quadrant order: bottom-right, bottom-left, top-right, top-left.
+        let candidates: [CGRect] = [
+            CGRect(x: cursorLocalPoint.x + offset, y: cursorLocalPoint.y - size.height - offset, width: size.width, height: size.height),
+            CGRect(x: cursorLocalPoint.x - size.width - offset, y: cursorLocalPoint.y - size.height - offset, width: size.width, height: size.height),
+            CGRect(x: cursorLocalPoint.x + offset, y: cursorLocalPoint.y + offset, width: size.width, height: size.height),
+            CGRect(x: cursorLocalPoint.x - size.width - offset, y: cursorLocalPoint.y + offset, width: size.width, height: size.height)
+        ]
 
-        if originX + size.width > containerBounds.maxX - edgePadding {
-            originX = cursorLocalPoint.x - size.width - cursorOffset
+        var chosen: CGRect?
+        for rect in candidates {
+            guard safeBounds.contains(rect) else { continue }
+            let overlapsAvoid = avoidRects.contains { !$0.isEmpty && rect.insetBy(dx: -4, dy: -4).intersects($0) }
+            if !overlapsAvoid {
+                chosen = rect
+                break
+            }
         }
-        if originY < containerBounds.minY + edgePadding {
-            originY = cursorLocalPoint.y + cursorOffset
+
+        if chosen == nil {
+            // Fall back to first in-bounds quadrant, or clamped bottom-right.
+            if let inBounds = candidates.first(where: { safeBounds.contains($0) }) {
+                chosen = inBounds
+            } else {
+                var fallback = candidates[0]
+                fallback.origin.x = min(max(fallback.origin.x, safeBounds.minX), safeBounds.maxX - size.width)
+                fallback.origin.y = min(max(fallback.origin.y, safeBounds.minY), safeBounds.maxY - size.height)
+                chosen = fallback
+            }
         }
 
-        originX = min(max(originX, containerBounds.minX + edgePadding), containerBounds.maxX - size.width - edgePadding)
-        originY = min(max(originY, containerBounds.minY + edgePadding), containerBounds.maxY - size.height - edgePadding)
+        if let finalRect = chosen {
+            frame = CGRect(
+                x: finalRect.origin.x.rounded(),
+                y: finalRect.origin.y.rounded(),
+                width: size.width,
+                height: size.height
+            )
+        }
 
-        frame = CGRect(x: originX.rounded(), y: originY.rounded(), width: size.width, height: size.height)
-        needsDisplay = true
+        pixelCanvasView.cursorLocalPoint = cursorLocalPoint
+        pixelCanvasView.needsDisplay = true
+        syncFooter()
     }
 
-    /// Shows brief visual confirmation when the user presses `C` to copy `#RRGGBB`.
-    public func flashCopiedFeedback(_ hex: String) {
+    /// Shows brief inline confirmation when the user presses `C` to copy the sampled color.
+    public func flashCopiedFeedback(_ text: String) {
         feedbackClearTask?.cancel()
-        copiedFeedbackText = "已复制 \(hex)"
-        needsDisplay = true
+        copiedFeedbackText = "已复制 \(text)"
+        syncFooter()
         feedbackClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1100))
+            try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
             self?.copiedFeedbackText = nil
-            self?.needsDisplay = true
+            self?.syncFooter()
         }
     }
 
-    public override func draw(_ dirtyRect: NSRect) {
+    private func syncFooter() {
+        let logicalX = Int(cursorLocalPoint.x.rounded())
+        let logicalY = Int((screenSize.height - cursorLocalPoint.y).rounded())
+        let rInt = Int((sampledColor.r * 255).rounded())
+        let gInt = Int((sampledColor.g * 255).rounded())
+        let bInt = Int((sampledColor.b * 255).rounded())
+
+        footerReadoutView.coordText = "\(logicalX), \(logicalY)"
+        footerReadoutView.colorText = showRGBFormat
+            ? "\(rInt), \(gInt), \(bInt)"
+            : sampledColor.hexString
+        footerReadoutView.sampledColor = sampledColor
+        footerReadoutView.copiedFeedbackText = copiedFeedbackText
+        footerReadoutView.needsDisplay = true
+    }
+}
+
+/// Top pixel-zoom preview canvas inside `MagnifierView`.
+@MainActor
+private final class MagnifierPixelCanvasView: NSView {
+    private let sourceImage: CGImage
+    private let screenSize: CGSize
+    private let backingScale: CGFloat
+    private let zoomFactor: CGFloat
+    private let gridCols: Int
+    private let gridRows: Int
+
+    var cursorLocalPoint: CGPoint = .zero
+
+    init(
+        sourceImage: CGImage,
+        screenSize: CGSize,
+        backingScale: CGFloat,
+        zoomFactor: CGFloat,
+        gridCols: Int,
+        gridRows: Int
+    ) {
+        self.sourceImage = sourceImage
+        self.screenSize = screenSize
+        self.backingScale = backingScale
+        self.zoomFactor = zoomFactor
+        self.gridCols = gridCols
+        self.gridRows = gridRows
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
 
-        let boundsRect = bounds
-        let previewRect = CGRect(
-            x: 0,
-            y: footerHeight,
-            width: boundsRect.width,
-            height: boundsRect.height - footerHeight
-        )
-        let footerRect = CGRect(
-            x: 0,
-            y: 0,
-            width: boundsRect.width,
-            height: footerHeight
-        )
-
-        // 1. Dark backdrop for out-of-bounds pixels around screen edges.
-        ctx.setFillColor(NSColor(calibratedWhite: 0.08, alpha: 0.96).cgColor)
+        let previewRect = bounds
+        ctx.setFillColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0).cgColor)
         ctx.fill(previewRect)
 
-        // 2. 8x nearest-neighbor zoomed pixel patch centered on the pixel under cursor.
         let halfCols = gridCols / 2
         let halfRows = gridRows / 2
         let centerPx = Int(floor(cursorLocalPoint.x * backingScale))
         let centerPyFromTop = Int(floor((screenSize.height - cursorLocalPoint.y) * backingScale))
+
+        // Center the exact target pixel cell at `previewRect.midX, previewRect.midY`.
+        let centerCellOriginX = (previewRect.midX - zoomFactor / 2).rounded()
+        let centerCellOriginY = (previewRect.midY - zoomFactor / 2).rounded()
+        let gridOriginX = centerCellOriginX - CGFloat(halfCols) * zoomFactor
+        let gridTopY = centerCellOriginY + CGFloat(halfRows + 1) * zoomFactor
 
         let patchRect = CGRect(
             x: CGFloat(centerPx - halfCols),
@@ -155,8 +322,8 @@ public final class MagnifierView: NSView {
             let dxPixels = clipped.minX - patchRect.minX
             let dyPixelsFromTop = clipped.minY - patchRect.minY
             let destRect = CGRect(
-                x: previewRect.minX + dxPixels * zoomFactor,
-                y: previewRect.maxY - (dyPixelsFromTop + clipped.height) * zoomFactor,
+                x: gridOriginX + dxPixels * zoomFactor,
+                y: gridTopY - (dyPixelsFromTop + clipped.height) * zoomFactor,
                 width: clipped.width * zoomFactor,
                 height: clipped.height * zoomFactor
             )
@@ -168,102 +335,100 @@ public final class MagnifierView: NSView {
             ctx.restoreGState()
         }
 
-        // 3. Subtle pixel grid lines.
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.10).cgColor)
+        // Whisper-subtle pixel grid
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.08).cgColor)
         ctx.setLineWidth(0.5)
-        for col in 1..<gridCols {
-            let x = previewRect.minX + CGFloat(col) * zoomFactor
+        for col in 0...gridCols {
+            let x = gridOriginX + CGFloat(col) * zoomFactor
+            guard x > previewRect.minX && x < previewRect.maxX else { continue }
             ctx.move(to: CGPoint(x: x, y: previewRect.minY))
             ctx.addLine(to: CGPoint(x: x, y: previewRect.maxY))
         }
-        for row in 1..<gridRows {
-            let y = previewRect.minY + CGFloat(row) * zoomFactor
+        for row in 0...gridRows {
+            let y = gridTopY - CGFloat(row) * zoomFactor
+            guard y > previewRect.minY && y < previewRect.maxY else { continue }
             ctx.move(to: CGPoint(x: previewRect.minX, y: y))
             ctx.addLine(to: CGPoint(x: previewRect.maxX, y: y))
         }
         ctx.strokePath()
 
-        // 4. Center crosshair and center pixel focus box.
-        let centerCellRect = CGRect(
-            x: previewRect.minX + CGFloat(halfCols) * zoomFactor,
-            y: previewRect.minY + CGFloat(halfRows) * zoomFactor,
-            width: zoomFactor,
-            height: zoomFactor
-        )
-        let crosshairColor = NSColor(srgbRed: 0.20, green: 0.44, blue: 1.0, alpha: 0.85).cgColor
-        ctx.setStrokeColor(crosshairColor)
-        ctx.setLineWidth(1.5)
-        // Left, Right, Bottom, Top segments stopping cleanly at center cell edges
-        ctx.move(to: CGPoint(x: previewRect.minX, y: centerCellRect.midY))
-        ctx.addLine(to: CGPoint(x: centerCellRect.minX, y: centerCellRect.midY))
-        ctx.move(to: CGPoint(x: centerCellRect.maxX, y: centerCellRect.midY))
-        ctx.addLine(to: CGPoint(x: previewRect.maxX, y: centerCellRect.midY))
-        ctx.move(to: CGPoint(x: centerCellRect.midX, y: previewRect.minY))
-        ctx.addLine(to: CGPoint(x: centerCellRect.midX, y: centerCellRect.minY))
-        ctx.move(to: CGPoint(x: centerCellRect.midX, y: centerCellRect.maxY))
-        ctx.addLine(to: CGPoint(x: centerCellRect.midX, y: previewRect.maxY))
+        // Crisp Feishu-blue crosshair + center pixel frame
+        let centerCell = CGRect(x: centerCellOriginX, y: centerCellOriginY, width: zoomFactor, height: zoomFactor)
+        let crosshair = SnapCastPalette.feishuBlue.withAlphaComponent(0.88).cgColor
+        ctx.setStrokeColor(crosshair)
+        ctx.setLineWidth(1.25)
+        ctx.move(to: CGPoint(x: previewRect.minX, y: centerCell.midY))
+        ctx.addLine(to: CGPoint(x: centerCell.minX, y: centerCell.midY))
+        ctx.move(to: CGPoint(x: centerCell.maxX, y: centerCell.midY))
+        ctx.addLine(to: CGPoint(x: previewRect.maxX, y: centerCell.midY))
+        ctx.move(to: CGPoint(x: centerCell.midX, y: previewRect.minY))
+        ctx.addLine(to: CGPoint(x: centerCell.midX, y: centerCell.minY))
+        ctx.move(to: CGPoint(x: centerCell.midX, y: centerCell.maxY))
+        ctx.addLine(to: CGPoint(x: centerCell.midX, y: previewRect.maxY))
         ctx.strokePath()
 
         ctx.setStrokeColor(NSColor.white.cgColor)
-        ctx.setLineWidth(1.5)
-        ctx.stroke(centerCellRect.insetBy(dx: -0.5, dy: -0.5))
-        ctx.setStrokeColor(crosshairColor)
-        ctx.setLineWidth(1.0)
-        ctx.stroke(centerCellRect.insetBy(dx: 0.5, dy: 0.5))
+        ctx.setLineWidth(1.25)
+        ctx.stroke(centerCell.insetBy(dx: -0.5, dy: -0.5))
+        ctx.setStrokeColor(crosshair)
+        ctx.setLineWidth(0.9)
+        ctx.stroke(centerCell.insetBy(dx: 0.5, dy: 0.5))
+    }
+}
 
-        // 5. Dark translucent info footer.
-        ctx.setFillColor(NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.94).cgColor)
-        ctx.fill(footerRect)
+/// Compact 2-line frosted readout footer inside `MagnifierView` (`34pt` tall).
+@MainActor
+private final class MagnifierFooterView: NSView {
+    var coordText: String = "0, 0"
+    var colorText: String = "#000000"
+    var sampledColor: RGBAColor = RGBAColor(r: 0, g: 0, b: 0, a: 1)
+    var copiedFeedbackText: String?
 
-        // Subtle separator line between preview and footer.
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.move(to: CGPoint(x: 0, y: footerHeight))
-        ctx.addLine(to: CGPoint(x: boundsRect.width, y: footerHeight))
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+
+        // Subtle top separator
+        ctx.setStrokeColor(SnapCastPalette.hairlineBorder.cgColor)
+        ctx.setLineWidth(0.5)
+        ctx.move(to: CGPoint(x: 0, y: bounds.maxY - 0.25))
+        ctx.addLine(to: CGPoint(x: bounds.maxX, y: bounds.maxY - 0.25))
         ctx.strokePath()
 
-        // Coordinates (top-left logical coordinates matching macOS screenshot convention).
-        let logicalX = Int(cursorLocalPoint.x.rounded())
-        let logicalY = Int((screenSize.height - cursorLocalPoint.y).rounded())
-        let rInt = Int((sampledColor.r * 255).rounded())
-        let gInt = Int((sampledColor.g * 255).rounded())
-        let bInt = Int((sampledColor.b * 255).rounded())
+        let coordAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+        ]
+        (coordText as NSString).draw(at: NSPoint(x: 8, y: 18), withAttributes: coordAttrs)
 
-        let monoFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
-        let hintFont = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        if let feedback = copiedFeedbackText {
+            let feedbackAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                .foregroundColor: SnapCastPalette.successGreen
+            ]
+            (feedback as NSString).draw(at: NSPoint(x: 8, y: 4.5), withAttributes: feedbackAttrs)
+            return
+        }
 
-        let coordText = "POS: \(logicalX), \(logicalY)"
-        let rgbText = "RGB: \(rInt), \(gInt), \(bInt)"
-        let bottomText = copiedFeedbackText ?? "\(sampledColor.hexString)  [C 复制]"
+        // Color swatch chip + crisp HEX/RGB value
+        let swatchRect = CGRect(x: 8, y: 5.5, width: 9.5, height: 9.5)
+        let swatchPath = CGPath(roundedRect: swatchRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+        ctx.setFillColor(sampledColor.cgColor)
+        ctx.addPath(swatchPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.50).cgColor)
+        ctx.setLineWidth(0.6)
+        ctx.addPath(swatchPath)
+        ctx.strokePath()
 
-        let primaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: monoFont,
+        let colorAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
             .foregroundColor: NSColor.white.withAlphaComponent(0.95)
         ]
-        let secondaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: monoFont,
-            .foregroundColor: NSColor.white.withAlphaComponent(0.78)
-        ]
-        let bottomAttrs: [NSAttributedString.Key: Any] = [
-            .font: copiedFeedbackText != nil ? NSFont.systemFont(ofSize: 10, weight: .semibold) : hintFont,
-            .foregroundColor: copiedFeedbackText != nil
-                ? NSColor(srgbRed: 0.35, green: 0.85, blue: 0.55, alpha: 1.0)
-                : NSColor.white.withAlphaComponent(0.82)
-        ]
-
-        // Line 1: Coordinates
-        (coordText as NSString).draw(at: NSPoint(x: 8, y: footerHeight - 17), withAttributes: primaryAttrs)
-        // Line 2: RGB
-        (rgbText as NSString).draw(at: NSPoint(x: 8, y: footerHeight - 33), withAttributes: secondaryAttrs)
-
-        // Line 3: Color swatch + Hex / copy hint
-        let swatchRect = CGRect(x: 8, y: 8, width: 11, height: 11)
-        ctx.setFillColor(sampledColor.cgColor)
-        ctx.fill(swatchRect)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65).cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.stroke(swatchRect)
-
-        (bottomText as NSString).draw(at: NSPoint(x: 24, y: 7), withAttributes: bottomAttrs)
+        (colorText as NSString).draw(at: NSPoint(x: 22, y: 4.5), withAttributes: colorAttrs)
     }
 }

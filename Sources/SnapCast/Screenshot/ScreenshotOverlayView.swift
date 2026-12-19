@@ -7,6 +7,7 @@ import SnapCastCore
 public protocol ScreenshotOverlayViewDelegate: AnyObject {
     func overlayViewDidActivateHover(_ view: ScreenshotOverlayView)
     func overlayViewDidLockSelection(_ view: ScreenshotOverlayView)
+    func overlayViewDidClearSelection(_ view: ScreenshotOverlayView)
     func overlayView(_ view: ScreenshotOverlayView, didCopyColorHex hex: String)
     func overlayView(_ view: ScreenshotOverlayView, didRequestCopy selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestSave selectionRect: CGRect, annotations: [AnnotationItem])
@@ -16,9 +17,9 @@ public protocol ScreenshotOverlayViewDelegate: AnyObject {
     func overlayViewDidRequestCancel(_ view: ScreenshotOverlayView)
 }
 
-/// Interactive full-screen canvas for Feishu-style screenshot capture, window auto-snapping,
-/// freeform selection, 8-handle resizing, pixel magnifier loupe, vector annotations,
-/// inline text editing, mosaic/blur, and keyboard shortcuts.
+/// Interactive full-screen canvas for Feishu-grade minimalist screenshot capture,
+/// 3-tier smart boundary snapping, hierarchy cycling (`Tab` / Scroll), magnetic alignment guides,
+/// auto-trim, compact precision magnifier, vector annotations, and 3-stage `Esc` ergonomics.
 @MainActor
 public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private enum InteractionMode {
@@ -35,29 +36,75 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case topLeft, top, topRight
         case left, right
         case bottomLeft, bottom, bottomRight
+
+        var activeEdges: Set<RectEdge> {
+            switch self {
+            case .topLeft: return [.left, .top]
+            case .top: return [.top]
+            case .topRight: return [.right, .top]
+            case .left: return [.left]
+            case .right: return [.right]
+            case .bottomLeft: return [.left, .bottom]
+            case .bottom: return [.bottom]
+            case .bottomRight: return [.right, .bottom]
+            }
+        }
+
+        var isCorner: Bool {
+            switch self {
+            case .topLeft, .topRight, .bottomLeft, .bottomRight: return true
+            case .top, .left, .right, .bottom: return false
+            }
+        }
     }
 
     public let capture: FrozenDisplayCapture
     public weak var delegate: ScreenshotOverlayViewDelegate?
 
-    private let windows: [WindowInfo]
+    private let boundaryEngine: BoundarySessionEngine
+    private let showMagnifierOnHover: Bool
+
     private var mode: InteractionMode = .hovering
     private var isSelectionLockedElsewhere: Bool = false
 
-    private var hoveredWindow: WindowInfo?
+    // Hover / boundary hierarchy state
+    private var hoveredHierarchy: BoundaryHierarchy?
     private var hoveredRectLocal: CGRect?
+    private var isFullScreenHoverOverride: Bool = false
+    private var previousNonFullSelectionRect: CGRect?
     private var selectionRect: CGRect = .zero
     private var currentMouseLocal: CGPoint?
+    private var hoveredHandle: ResizeHandle?
+    private var activeSnapGuides: [SnapGuide] = []
+    private var lastDimensionBadgeRect: CGRect = .zero
+
+    // Transient secondary pill text (e.g., "窗口 · 2/4", "已裁边") shown briefly on cycle/trim
+    private var transientStatusBadge: String?
+    private var transientStatusClearTask: Task<Void, Never>?
+
+    // Scroll-wheel accumulator for smooth trackpad level stepping
+    private var scrollWheelAccumulator: CGFloat = 0
+
+    // Live modifier tracking
+    private var isOptionHeld: Bool = false
+    private var isShiftHeld: Bool = false
+    private var isCommandHeld: Bool = false
 
     // Annotation state
     private var document = AnnotationDocument()
     private var activeTool: AnnotationTool = .select
-    private var activeColor: RGBAColor = RGBAColor.palette.first ?? RGBAColor(r: 0.96, g: 0.26, b: 0.21)
+    private var lastPrivacyTool: AnnotationTool = .mosaic
+    private var activeColor: RGBAColor = SnapCastPalette.curatedColors[0]
     private var activeLineWidth: CGFloat = 4.0
     private var selectedAnnotationID: UUID?
     private var draftAnnotation: AnnotationItem?
     private var cachedDraftFilterImage: CGImage?
     private var lastLiveFilterRenderTime: CFAbsoluteTime = 0
+
+    // Double-click safeguard for single-click stepNumber tool
+    private var lastStepClickTime: CFAbsoluteTime = 0
+    private var lastStepClickPoint: CGPoint = .zero
+    private var lastStepCreatedID: UUID?
 
     // Cached WYSIWYG rendered crop image (produced by SnapCastCore's AnnotationRenderer)
     private var cachedSelectionImage: CGImage?
@@ -71,20 +118,25 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var activeTextOriginInSelection: CGPoint?
     private var trackingAreaRef: NSTrackingArea?
 
-    private let feishuBlue = NSColor(srgbRed: 0.20, green: 0.44, blue: 1.0, alpha: 1.0)
-    private let handleSize: CGFloat = 8.0
+    private let handleSize: CGFloat = 7.0
+    private let hoveredHandleSize: CGFloat = 8.5
     private let handleHitRadius: CGFloat = 10.0
 
-    public init(capture: FrozenDisplayCapture, windows: [WindowInfo]) {
+    public init(
+        capture: FrozenDisplayCapture,
+        boundaryEngine: BoundarySessionEngine,
+        showMagnifierOnHover: Bool = false
+    ) {
         self.capture = capture
-        self.windows = windows
+        self.boundaryEngine = boundaryEngine
+        self.showMagnifierOnHover = showMagnifierOnHover
         let viewBounds = CGRect(origin: .zero, size: capture.screen.frame.size)
         self.magnifierView = MagnifierView(
             sourceImage: capture.image,
             screenSize: capture.screen.frame.size,
             backingScale: capture.backingScaleFactor
         )
-        self.toolbarView = ScreenshotToolbarView(frame: .zero)
+        self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
         super.init(frame: viewBounds)
 
         wantsLayer = true
@@ -102,15 +154,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     }
 
     public override var acceptsFirstResponder: Bool { true }
-    public override var isOpaque: Bool { true }
+    public override var isOpaque: Bool { false }
 
     // MARK: - Multi-display coordination
 
     /// Clears hover highlight & magnifier when cursor moves onto another display.
     public func clearHoverState() {
         if case .hovering = mode {
-            hoveredWindow = nil
+            hoveredHierarchy = nil
             hoveredRectLocal = nil
+            isFullScreenHoverOverride = false
             magnifierView.isHidden = true
             needsDisplay = true
         }
@@ -120,8 +173,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     public func setPassiveLockedElsewhere(_ passive: Bool) {
         isSelectionLockedElsewhere = passive
         if passive {
-            hoveredWindow = nil
+            hoveredHierarchy = nil
             hoveredRectLocal = nil
+            activeSnapGuides = []
             magnifierView.isHidden = true
             toolbarView.isHidden = true
             needsDisplay = true
@@ -135,7 +189,40 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             x: globalMousePoint.x - capture.screen.frame.origin.x,
             y: globalMousePoint.y - capture.screen.frame.origin.y
         )
+        currentMouseLocal = localPoint
         updateHover(at: localPoint)
+    }
+
+    // MARK: - 3-Stage Escape Entry Point
+
+    /// Shared 3-stage `Esc` state machine called by both `keyDown` and `ScreenshotOverlayPanel.cancelOperation`:
+    /// 1) Cancel active inline text / dismiss open quick-actions popover
+    /// 2) Active drawing tool -> deselect back to `.select` (hides detached style popover)
+    /// 3) Confirmed selection -> clear back to idle hover (enabling instant re-capture)
+    /// 4) Idle hover -> cancel session cleanly
+    public func handleEscapeKey() {
+        if activeTextField != nil {
+            cancelActiveTextField()
+            return
+        }
+        if toolbarView.dismissTransientPopovers() {
+            return
+        }
+        if case .selected = mode, activeTool != .select {
+            activeTool = .select
+            selectedAnnotationID = nil
+            syncToolbarState()
+            if let mouse = currentMouseLocal {
+                updateCursorForSelectedMode(at: mouse)
+            }
+            needsDisplay = true
+            return
+        }
+        if isSelectionActive() {
+            resetToHoverMode()
+            return
+        }
+        delegate?.overlayViewDidRequestCancel(self)
     }
 
     // MARK: - Tracking Areas
@@ -155,11 +242,66 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         trackingAreaRef = area
     }
 
-    // MARK: - Mouse Events
+    // MARK: - Modifier Key Handling
+
+    public override func flagsChanged(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let newOption = flags.contains(.option)
+        let newShift = flags.contains(.shift)
+        let newCommand = flags.contains(.command)
+
+        let shiftJustPressed = newShift && !isShiftHeld
+        isOptionHeld = newOption
+        isShiftHeld = newShift
+        isCommandHeld = newCommand
+
+        // Pressing Shift while magnifier is visible in hover mode toggles HEX ↔ RGB cleanly.
+        if shiftJustPressed, case .hovering = mode, !magnifierView.isHidden {
+            magnifierView.toggleColorFormat()
+        }
+
+        // Holding/releasing Option during idle hover toggles the precision magnifier on demand.
+        if case .hovering = mode, !isSelectionLockedElsewhere, let mouse = currentMouseLocal {
+            syncHoverMagnifierVisibility(at: mouse)
+        }
+
+        // Releasing/holding Option during active drag/move/resize refreshes magnetic guides immediately.
+        if isOptionHeld && !activeSnapGuides.isEmpty {
+            activeSnapGuides = []
+            needsDisplay = true
+        }
+
+        if case .selected = mode, let mouse = currentMouseLocal {
+            updateCursorForSelectedMode(at: mouse)
+        }
+
+        super.flagsChanged(with: event)
+    }
+
+    // MARK: - Mouse & Scroll Events
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard !isSelectionLockedElsewhere else { return }
+        guard case .hovering = mode else { return }
+
+        if event.hasPreciseScrollingDeltas {
+            scrollWheelAccumulator += event.scrollingDeltaY
+            let threshold: CGFloat = 18.0
+            if abs(scrollWheelAccumulator) >= threshold {
+                let delta = scrollWheelAccumulator > 0 ? 1 : -1
+                scrollWheelAccumulator = 0
+                stepBoundaryLevel(delta: delta)
+            }
+        } else if abs(event.scrollingDeltaY) > 0.1 {
+            let delta = event.scrollingDeltaY > 0 ? 1 : -1
+            stepBoundaryLevel(delta: delta)
+        }
+    }
 
     public override func mouseMoved(with event: NSEvent) {
         let localPoint = convert(event.locationInWindow, from: nil)
         currentMouseLocal = localPoint
+        syncModifiers(from: event)
 
         if isSelectionLockedElsewhere {
             NSCursor.arrow.set()
@@ -175,6 +317,11 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
 
         case .selected:
+            let newHoveredHandle = hitTestResizeHandle(at: localPoint)
+            if newHoveredHandle != hoveredHandle {
+                hoveredHandle = newHoveredHandle
+                needsDisplay = true
+            }
             updateCursorForSelectedMode(at: localPoint)
 
         default:
@@ -184,20 +331,62 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     public override func mouseExited(with event: NSEvent) {
         if case .hovering = mode {
-            hoveredWindow = nil
+            hoveredHierarchy = nil
             hoveredRectLocal = nil
             magnifierView.isHidden = true
             needsDisplay = true
+        } else if hoveredHandle != nil {
+            hoveredHandle = nil
+            needsDisplay = true
         }
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        guard !isSelectionLockedElsewhere else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        currentMouseLocal = localPoint
+
+        if activeTextField != nil {
+            commitActiveTextFieldIfNeeded()
+            window?.makeFirstResponder(self)
+            return
+        }
+        if toolbarView.dismissTransientPopovers() {
+            return
+        }
+
+        if isSelectionActive() {
+            // Right-clicking inside selection while a drawing tool is active returns to select mode;
+            // right-clicking outside or in select mode resets cleanly back to hover!
+            if selectionRect.contains(localPoint) && activeTool != .select {
+                activeTool = .select
+                selectedAnnotationID = nil
+                syncToolbarState()
+                updateCursorForSelectedMode(at: localPoint)
+                needsDisplay = true
+            } else {
+                resetToHoverMode()
+            }
+            return
+        }
+
+        // Right-click during idle hover exits immediately.
+        delegate?.overlayViewDidRequestCancel(self)
     }
 
     public override func mouseDown(with event: NSEvent) {
         guard !isSelectionLockedElsewhere else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         currentMouseLocal = localPoint
+        syncModifiers(from: event)
 
-        // Ignore clicks on the floating toolbar (handled directly by toolbar subviews).
-        if !toolbarView.isHidden && toolbarView.frame.contains(localPoint) {
+        // Ignore clicks on visible toolbar or detached popover capsules.
+        if toolbarView.containsInteractivePoint(localPoint) {
+            return
+        }
+
+        // Dismiss open quick-actions popover if user clicks outside it on the canvas.
+        if toolbarView.dismissTransientPopovers() {
             return
         }
 
@@ -206,8 +395,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             if !textField.frame.contains(localPoint) {
                 commitActiveTextFieldIfNeeded()
                 window?.makeFirstResponder(self)
-                // If still in text mode and clicked inside selection, immediately open a new text input.
-                if activeTool == .text, selectionRect.contains(localPoint) {
+                if activeTool == .text, selectionRect.contains(localPoint), event.clickCount == 1 {
                     beginInlineTextInput(atViewPoint: localPoint)
                 }
                 return
@@ -222,8 +410,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .hovering:
             mode = .draggingNewSelection(anchor: localPoint)
             selectionRect = CGRect(origin: localPoint, size: .zero)
-            magnifierView.isHidden = false
-            magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds)
+            activeSnapGuides = []
+            showPrecisionMagnifier(at: localPoint)
             needsDisplay = true
 
         case .selected:
@@ -231,15 +419,14 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             if let handle = hitTestResizeHandle(at: localPoint) {
                 selectedAnnotationID = nil
                 mode = .resizingSelection(handle: handle, startMouse: localPoint, initialRect: selectionRect)
-                magnifierView.isHidden = false
-                magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds)
+                activeSnapGuides = []
                 toolbarView.isHidden = true
+                showPrecisionMagnifier(at: localPoint)
                 needsDisplay = true
                 return
             }
 
             guard selectionRect.contains(localPoint) else {
-                // Clicking outside selection deselects any selected annotation.
                 if selectedAnnotationID != nil {
                     selectedAnnotationID = nil
                     needsDisplay = true
@@ -249,14 +436,28 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
             let selPoint = viewToSelectionPoint(localPoint)
 
-            // 2. Double-click inside selection in `.select` mode copies & finishes!
-            if event.clickCount == 2 && activeTool == .select {
+            // 2. Double-click inside selection copies & finishes cleanly regardless of active tool
+            // (inline text editing is already returned early above).
+            if event.clickCount == 2 {
+                // Undo accidental single-click step badge created moments earlier by click 1.
+                if activeTool == .stepNumber,
+                   let recentID = lastStepCreatedID,
+                   CFAbsoluteTimeGetCurrent() - lastStepClickTime < 0.45,
+                   hypot(selPoint.x - lastStepClickPoint.x, selPoint.y - lastStepClickPoint.y) < 8.0,
+                   document.items.last?.id == recentID
+                {
+                    document.undo()
+                    lastStepCreatedID = nil
+                    invalidateRenderCache()
+                }
                 triggerCopyAndFinish()
                 return
             }
 
-            // 3. Tool-specific interaction inside selection.
-            switch activeTool {
+            // 3. Command-hold temporarily allows dragging existing annotations even while a drawing tool is active.
+            let effectiveTool: AnnotationTool = isCommandHeld ? .select : activeTool
+
+            switch effectiveTool {
             case .select:
                 if let hitID = document.hitTest(point: selPoint, tolerance: 8.0) {
                     selectedAnnotationID = hitID
@@ -269,6 +470,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 } else {
                     selectedAnnotationID = nil
                     mode = .movingSelection(startMouse: localPoint, initialRect: selectionRect)
+                    activeSnapGuides = []
                     toolbarView.isHidden = true
                     NSCursor.closedHand.set()
                     needsDisplay = true
@@ -298,6 +500,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 )
                 document.add(item)
                 selectedAnnotationID = item.id
+                lastStepClickTime = CFAbsoluteTimeGetCurrent()
+                lastStepClickPoint = selPoint
+                lastStepCreatedID = item.id
                 invalidateRenderCache()
                 syncToolbarState()
                 needsDisplay = true
@@ -336,13 +541,22 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let rawPoint = convert(event.locationInWindow, from: nil)
         let localPoint = clampPoint(rawPoint, to: bounds)
         currentMouseLocal = localPoint
+        syncModifiers(from: event)
 
         switch mode {
         case .draggingNewSelection(let anchor):
-            let rect = normalizedRect(from: anchor, to: localPoint)
-            selectionRect = CoordinateMapper.clampRect(rect, to: bounds)
-            magnifierView.isHidden = false
-            magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds)
+            var rawRect = normalizedRect(from: anchor, to: localPoint)
+            if isShiftHeld {
+                rawRect = squareConstrainedRect(anchor: anchor, current: localPoint)
+            }
+            let snap = boundaryEngine.snapDrawRect(
+                rawRect,
+                anchorPoint: anchor,
+                bypass: isOptionHeld || isShiftHeld
+            )
+            selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
+            activeSnapGuides = snap.guides
+            showPrecisionMagnifier(at: localPoint)
             needsDisplay = true
 
         case .movingSelection(let startMouse, let initialRect):
@@ -351,15 +565,33 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             var moved = initialRect.offsetBy(dx: dx, dy: dy)
             moved.origin.x = min(max(moved.origin.x, bounds.minX), bounds.maxX - moved.width)
             moved.origin.y = min(max(moved.origin.y, bounds.minY), bounds.maxY - moved.height)
-            selectionRect = moved
+            let snap = boundaryEngine.snapMoveRect(moved, bypass: isOptionHeld)
+            var snapped = snap.rect
+            snapped.origin.x = min(max(snapped.origin.x, bounds.minX), bounds.maxX - snapped.width)
+            snapped.origin.y = min(max(snapped.origin.y, bounds.minY), bounds.maxY - snapped.height)
+            selectionRect = snapped
+            activeSnapGuides = snap.guides
             invalidateRenderCache()
             needsDisplay = true
 
         case .resizingSelection(let handle, let startMouse, let initialRect):
-            let updated = resizedRect(from: initialRect, handle: handle, deltaX: localPoint.x - startMouse.x, deltaY: localPoint.y - startMouse.y)
-            selectionRect = CoordinateMapper.clampRect(updated, to: bounds)
-            magnifierView.isHidden = false
-            magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds)
+            var updated = resizedRect(
+                from: initialRect,
+                handle: handle,
+                deltaX: localPoint.x - startMouse.x,
+                deltaY: localPoint.y - startMouse.y
+            )
+            if isShiftHeld && handle.isCorner {
+                updated = aspectConstrainedResize(initialRect: initialRect, candidate: updated, handle: handle)
+            }
+            let snap = boundaryEngine.snapResizeRect(
+                updated,
+                activeEdges: handle.activeEdges,
+                bypass: isOptionHeld || isShiftHeld
+            )
+            selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
+            activeSnapGuides = snap.guides
+            showPrecisionMagnifier(at: localPoint)
             invalidateRenderCache()
             needsDisplay = true
 
@@ -388,27 +620,36 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let rawPoint = convert(event.locationInWindow, from: nil)
         let localPoint = clampPoint(rawPoint, to: bounds)
         currentMouseLocal = localPoint
+        syncModifiers(from: event)
 
         switch mode {
         case .draggingNewSelection(let anchor):
+            activeSnapGuides = []
+            boundaryEngine.resetMagneticStickyState()
             let draggedRect = normalizedRect(from: anchor, to: localPoint)
             if draggedRect.width >= 6 && draggedRect.height >= 6 {
-                lockSelection(CoordinateMapper.clampRect(draggedRect, to: bounds))
+                let finalRect = selectionRect.width >= 6 && selectionRect.height >= 6
+                    ? selectionRect
+                    : CoordinateMapper.clampRect(draggedRect, to: bounds)
+                lockSelection(finalRect)
             } else if let snapped = hoveredRectLocal, snapped.width >= 6, snapped.height >= 6 {
                 lockSelection(CoordinateMapper.clampRect(snapped, to: bounds))
             } else {
-                // Fall back to full screen selection on single click over empty desktop.
                 lockSelection(bounds)
             }
 
         case .movingSelection:
+            activeSnapGuides = []
+            boundaryEngine.resetMagneticStickyState()
             mode = .selected
             invalidateRenderCache()
-            showAndPositionToolbar()
+            showAndPositionToolbar(animated: false)
             NSCursor.openHand.set()
             needsDisplay = true
 
         case .resizingSelection(_, _, let initialRect):
+            activeSnapGuides = []
+            boundaryEngine.resetMagneticStickyState()
             mode = .selected
             magnifierView.isHidden = true
             let netOriginShift = CGSize(
@@ -422,7 +663,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 syncToolbarState()
             }
             invalidateRenderCache()
-            showAndPositionToolbar()
+            showAndPositionToolbar(animated: false)
             updateCursorForSelectedMode(at: localPoint)
             needsDisplay = true
 
@@ -461,7 +702,6 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     // MARK: - Keyboard Shortcuts
 
     public override func keyDown(with event: NSEvent) {
-        // When inline NSTextField is focused, let it handle key events directly.
         if activeTextField != nil {
             super.keyDown(with: event)
             return
@@ -471,17 +711,31 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-        // Esc -> cancel
+        // 3-Stage Esc
         if keyCode == 53 {
-            delegate?.overlayViewDidRequestCancel(self)
+            handleEscapeKey()
             return
         }
 
-        // Return / Numpad Enter -> Copy & Finish
+        // Return / Numpad Enter -> Instant Copy & Finish
         if keyCode == 36 || keyCode == 76 {
             if hasActiveSelectionOrHover() {
                 triggerCopyAndFinish()
             }
+            return
+        }
+
+        // Tab / Shift+Tab -> cycle nested boundary levels in hover mode
+        if keyCode == 48 {
+            if case .hovering = mode, !isSelectionLockedElsewhere {
+                stepBoundaryLevel(delta: flags.contains(.shift) ? -1 : 1)
+            }
+            return
+        }
+
+        // Space -> toggle Full Screen <-> Snapped region
+        if keyCode == 49 {
+            toggleFullScreenSelection()
             return
         }
 
@@ -521,12 +775,19 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // Single-key shortcuts (no Command/Control/Option modifiers)
-        let hasModifier = !flags.intersection([.command, .control, .option]).isEmpty
-        if !hasModifier {
+        // Single-key shortcuts (no Command / Control / Option)
+        let hasPrimaryModifier = !flags.intersection([.command, .control, .option]).isEmpty
+        if !hasPrimaryModifier {
             switch chars {
+            case "1": toggleToolShortcut(.rect); return
+            case "2": toggleToolShortcut(.ellipse); return
+            case "3": toggleToolShortcut(.arrow); return
+            case "4": toggleToolShortcut(.pen); return
+            case "5": toggleToolShortcut(.text); return
+            case "6": toggleToolShortcut(.stepNumber); return
+            case "7": togglePrivacyShortcut(); return
             case "c":
-                copyHexUnderCursor()
+                copyColorUnderCursor()
                 return
             case "p":
                 if hasActiveSelectionOrHover() {
@@ -538,6 +799,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                     triggerOCR()
                 }
                 return
+            case "v":
+                if hasActiveSelectionOrHover() {
+                    triggerSwitchToRecord()
+                }
+                return
+            case "t":
+                if hasActiveSelectionOrHover() {
+                    performAutoTrim(mode: flags.contains(.shift) ? .smartPadded : .tight)
+                }
+                return
             default:
                 break
             }
@@ -546,14 +817,14 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         super.keyDown(with: event)
     }
 
-    // MARK: - Inline Text Editing
+    // MARK: - Inline Text Editing (Clean Frameless Shadow-Backed Typography)
 
     private func beginInlineTextInput(atViewPoint viewPoint: CGPoint) {
         commitActiveTextFieldIfNeeded()
 
         let fontSize = textFontSize(for: activeLineWidth)
-        let fieldHeight = (fontSize * 1.55 + 10).rounded()
-        let availableWidth = max(80, selectionRect.maxX - viewPoint.x - 6)
+        let fieldHeight = (fontSize * 1.45 + 8).rounded()
+        let availableWidth = max(90, selectionRect.maxX - viewPoint.x - 6)
         let initialWidth = min(180, availableWidth)
         let fieldX = min(max(viewPoint.x, selectionRect.minX + 4), max(selectionRect.minX + 4, selectionRect.maxX - initialWidth - 4))
         let fieldY = min(max(viewPoint.y - fieldHeight / 2, selectionRect.minY + 4), max(selectionRect.minY + 4, selectionRect.maxY - fieldHeight - 4))
@@ -561,27 +832,32 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let field = NSTextField(frame: CGRect(x: fieldX, y: fieldY, width: initialWidth, height: fieldHeight))
         field.isBordered = false
         field.isBezeled = false
-        field.drawsBackground = true
-        field.backgroundColor = activeColor.relativeLuminance < 0.35
-            ? NSColor.white.withAlphaComponent(0.88)
-            : NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.78)
+        field.drawsBackground = false
+        field.backgroundColor = .clear
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: fontSize, weight: .bold)
-        field.textColor = NSColor(cgColor: activeColor.cgColor) ?? .systemRed
+        field.textColor = NSColor(cgColor: activeColor.cgColor) ?? SnapCastPalette.dangerRed
+
         let placeholderColor: NSColor = activeColor.relativeLuminance < 0.35
             ? NSColor.black.withAlphaComponent(0.45)
-            : NSColor.white.withAlphaComponent(0.55)
+            : NSColor.white.withAlphaComponent(0.62)
         field.placeholderAttributedString = NSAttributedString(
-            string: "输入文字 (Enter 确认)",
+            string: "输入文字",
             attributes: [
-                .font: NSFont.systemFont(ofSize: max(12, fontSize - 3), weight: .regular),
+                .font: NSFont.systemFont(ofSize: max(12, fontSize - 2), weight: .medium),
                 .foregroundColor: placeholderColor
             ]
         )
+
         field.wantsLayer = true
         field.layer?.cornerRadius = 4
-        field.layer?.borderWidth = 1.2
-        field.layer?.borderColor = feishuBlue.cgColor
+        field.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14).cgColor
+        field.layer?.borderWidth = 1.0
+        field.layer?.borderColor = SnapCastPalette.feishuBlue.withAlphaComponent(0.75).cgColor
+        field.layer?.shadowColor = NSColor.black.cgColor
+        field.layer?.shadowOpacity = 0.55
+        field.layer?.shadowRadius = 2.5
+        field.layer?.shadowOffset = CGSize(width: 0, height: -1)
         field.delegate = self
 
         addSubview(field)
@@ -651,10 +927,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     public func controlTextDidChange(_ obj: Notification) {
         guard let field = activeTextField else { return }
-        let font = field.font ?? NSFont.systemFont(ofSize: textFontSize(for: activeLineWidth), weight: .semibold)
+        let font = field.font ?? NSFont.systemFont(ofSize: textFontSize(for: activeLineWidth), weight: .bold)
         let measured = (field.stringValue as NSString).size(withAttributes: [.font: font])
         let maxAllowedWidth = max(100, selectionRect.maxX - field.frame.minX - 6)
-        let targetWidth = min(max(140, measured.width + 24), maxAllowedWidth)
+        let targetWidth = min(max(120, measured.width + 24), maxAllowedWidth)
         if abs(targetWidth - field.frame.width) > 2 {
             var f = field.frame
             f.size.width = targetWidth
@@ -682,11 +958,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .selectTool(let tool):
             commitActiveTextFieldIfNeeded()
             activeTool = tool
+            if tool == .mosaic || tool == .blur {
+                lastPrivacyTool = tool
+            }
             if tool != .select {
                 selectedAnnotationID = nil
             }
             syncToolbarState()
-            toolbarView.position(around: selectionRect, in: bounds)
             if let mouse = currentMouseLocal {
                 updateCursorForSelectedMode(at: mouse)
             }
@@ -695,10 +973,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .selectColor(let color):
             activeColor = color
             if let field = activeTextField {
-                field.textColor = NSColor(cgColor: color.cgColor) ?? .systemRed
-                field.backgroundColor = color.relativeLuminance < 0.35
-                    ? NSColor.white.withAlphaComponent(0.88)
-                    : NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.78)
+                field.textColor = NSColor(cgColor: color.cgColor) ?? SnapCastPalette.dangerRed
             }
             syncToolbarState()
 
@@ -722,10 +997,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             triggerOCR()
 
         case .switchToRecord:
-            commitActiveTextFieldIfNeeded()
-            let rect = effectiveSelectionRect()
-            guard rect.width >= 4, rect.height >= 4 else { return }
-            delegate?.overlayView(self, didRequestSwitchToRecord: rect)
+            triggerSwitchToRecord()
+
+        case .autoTrimTight:
+            performAutoTrim(mode: .tight)
+
+        case .autoTrimPadded:
+            performAutoTrim(mode: .smartPadded)
 
         case .save:
             triggerSave()
@@ -736,6 +1014,21 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         case .finishCopy:
             triggerCopyAndFinish()
+        }
+    }
+
+    private func toggleToolShortcut(_ tool: AnnotationTool) {
+        guard isSelectionActive() else { return }
+        let target: AnnotationTool = (activeTool == tool) ? .select : tool
+        handleToolbarAction(.selectTool(target))
+    }
+
+    private func togglePrivacyShortcut() {
+        guard isSelectionActive() else { return }
+        if activeTool == .mosaic || activeTool == .blur {
+            handleToolbarAction(.selectTool(.select))
+        } else {
+            handleToolbarAction(.selectTool(lastPrivacyTool))
         }
     }
 
@@ -760,7 +1053,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func copyHexUnderCursor() {
+    private func copyColorUnderCursor() {
         let localPoint = currentMouseLocal ?? {
             let mouse = NSEvent.mouseLocation
             return CGPoint(
@@ -781,12 +1074,96 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         ) else {
             return
         }
-        let hex = color.hexString
+
+        let formatted: String
+        if magnifierView.showRGBFormat {
+            let r = Int((color.r * 255).rounded())
+            let g = Int((color.g * 255).rounded())
+            let b = Int((color.b * 255).rounded())
+            formatted = "rgb(\(r), \(g), \(b))"
+        } else {
+            formatted = color.hexString
+        }
+
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(hex, forType: .string)
-        magnifierView.flashCopiedFeedback(hex)
-        delegate?.overlayView(self, didCopyColorHex: hex)
+        pasteboard.setString(formatted, forType: .string)
+        magnifierView.flashCopiedFeedback(formatted)
+        flashTransientStatus("已复制 \(formatted)", durationMs: 1000)
+        delegate?.overlayView(self, didCopyColorHex: formatted)
+    }
+
+    private func performAutoTrim(mode trimMode: AutoTrimMode) {
+        commitActiveTextFieldIfNeeded()
+        if case .hovering = mode {
+            let target = effectiveSelectionRect()
+            guard target.width >= 8, target.height >= 8 else { return }
+            lockSelection(target)
+        }
+
+        guard isSelectionActive() else { return }
+        let original = selectionRect
+        guard let trimmed = boundaryEngine.autoTrim(selectionLocal: original, mode: trimMode) else {
+            flashTransientStatus("已是紧凑边界", durationMs: 950)
+            return
+        }
+
+        let clamped = CoordinateMapper.clampRect(trimmed, to: bounds)
+        guard clamped.width >= 8, clamped.height >= 8 else {
+            flashTransientStatus("已是紧凑边界", durationMs: 950)
+            return
+        }
+
+        let dx = original.origin.x - clamped.origin.x
+        let dy = original.origin.y - clamped.origin.y
+        if (abs(dx) > 0.5 || abs(dy) > 0.5), !document.items.isEmpty {
+            for item in document.items {
+                document.update(item.translated(dx: dx, dy: dy))
+            }
+            syncToolbarState()
+        }
+
+        selectionRect = clamped
+        invalidateRenderCache()
+        showAndPositionToolbar(animated: false)
+        switch trimMode {
+        case .tight:
+            flashTransientStatus("已裁白边", durationMs: 1100)
+        case .padded(let margin):
+            flashTransientStatus("留白 +\(Int(margin.rounded()))pt", durationMs: 1100)
+        }
+        needsDisplay = true
+    }
+
+    private func toggleFullScreenSelection() {
+        if case .hovering = mode {
+            isFullScreenHoverOverride.toggle()
+            if isFullScreenHoverOverride {
+                hoveredRectLocal = bounds
+                flashTransientStatus("全屏", durationMs: 1100)
+            } else {
+                hoveredRectLocal = hoveredHierarchy?.activeCandidate?.rectLocal ?? bounds
+                if let label = hoveredHierarchy?.levelDisplayText {
+                    flashTransientStatus(label, durationMs: 1100)
+                }
+            }
+            needsDisplay = true
+            return
+        }
+
+        guard isSelectionActive() else { return }
+        let isAlreadyFull = abs(selectionRect.width - bounds.width) < 2 && abs(selectionRect.height - bounds.height) < 2
+        if isAlreadyFull, let previous = previousNonFullSelectionRect, previous.width >= 8, previous.height >= 8 {
+            selectionRect = previous
+            flashTransientStatus("还原选区", durationMs: 900)
+        } else {
+            previousNonFullSelectionRect = selectionRect
+            selectionRect = bounds
+            flashTransientStatus("全屏", durationMs: 900)
+        }
+        invalidateRenderCache()
+        showAndPositionToolbar(animated: false)
+        needsDisplay = true
     }
 
     private func triggerCopyAndFinish() {
@@ -817,6 +1194,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         delegate?.overlayView(self, didRequestOCR: rect, annotations: document.items)
     }
 
+    private func triggerSwitchToRecord() {
+        commitActiveTextFieldIfNeeded()
+        let rect = effectiveSelectionRect()
+        guard rect.width >= 4, rect.height >= 4 else { return }
+        delegate?.overlayView(self, didRequestSwitchToRecord: rect)
+    }
+
     // MARK: - Drawing
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -830,9 +1214,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         let activeRect = currentHighlightRect()
 
-        // 2. Dark scrim outside selection (or full screen if passive/no highlight).
+        // 2. Airy 36% dim scrim outside selection (or full screen when passive).
         ctx.saveGState()
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.46).cgColor)
+        ctx.setFillColor(SnapCastPalette.scrimColor.cgColor)
         if let rect = activeRect, rect.width >= 1, rect.height >= 1 {
             let scrimPath = CGMutablePath()
             scrimPath.addRect(bounds)
@@ -845,6 +1229,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
 
         guard let rect = activeRect, rect.width >= 1, rect.height >= 1 else {
+            lastDimensionBadgeRect = .zero
             return
         }
 
@@ -859,32 +1244,31 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 ctx.restoreGState()
             }
 
-            // If dragging an existing annotation in `.select` mode, draw its live translated preview.
             if case .movingAnnotation(let id, _, let offset) = mode,
                let item = document.items.first(where: { $0.id == id })
             {
-                let previewItem = offsetAnnotationItem(item, by: offset)
+                let previewItem = item.translated(dx: offset.width, dy: offset.height)
                 drawLiveAnnotationPreview(previewItem, in: ctx, selectionOrigin: rect.origin, clipRect: rect)
             }
 
-            // If drawing a new draft annotation, draw its live preview smoothly.
             if let draft = draftAnnotation {
                 drawLiveAnnotationPreview(draft, in: ctx, selectionOrigin: rect.origin, clipRect: rect)
             }
 
-            // Highlight currently selected annotation in `.select` mode so user knows what Delete/drag affects.
             if activeTool == .select,
                let selectedID = selectedAnnotationID,
                let selectedItem = document.items.first(where: { $0.id == selectedID })
             {
                 var visualItem = selectedItem
                 if case .movingAnnotation(let movingID, _, let offset) = mode, movingID == selectedID {
-                    visualItem = offsetAnnotationItem(selectedItem, by: offset)
+                    visualItem = selectedItem.translated(dx: offset.width, dy: offset.height)
                 }
-                let itemBox = selectionBoundingBox(for: visualItem).offsetBy(dx: rect.origin.x, dy: rect.origin.y).insetBy(dx: -4, dy: -4)
+                let itemBox = selectionBoundingBox(for: visualItem)
+                    .offsetBy(dx: rect.origin.x, dy: rect.origin.y)
+                    .insetBy(dx: -4, dy: -4)
                 ctx.saveGState()
                 ctx.clip(to: rect)
-                ctx.setStrokeColor(feishuBlue.cgColor)
+                ctx.setStrokeColor(SnapCastPalette.feishuBlue.cgColor)
                 ctx.setLineWidth(1.2)
                 ctx.setLineDash(phase: 0, lengths: [4, 3])
                 ctx.stroke(itemBox)
@@ -892,94 +1276,66 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // 4. Crisp glowing Feishu-blue selection border.
+        // 4. Crisp 1pt Feishu-blue magnetic alignment hairlines during active drag/move/resize.
+        if !activeSnapGuides.isEmpty {
+            drawSnapGuides(in: ctx)
+        }
+
+        // 5. Crisp solid 2px Feishu-blue selection frame (zero neon glow blur, zero double hairline).
         ctx.saveGState()
-        ctx.setShadow(
-            offset: .zero,
-            blur: 5,
-            color: feishuBlue.withAlphaComponent(0.55).cgColor
-        )
-        ctx.setStrokeColor(feishuBlue.cgColor)
-        ctx.setLineWidth(1.8)
+        ctx.setStrokeColor(SnapCastPalette.feishuBlue.cgColor)
+        ctx.setLineWidth(SnapCastPalette.selectionBorderWidth)
         ctx.stroke(rect.insetBy(dx: -0.5, dy: -0.5))
         ctx.restoreGState()
 
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.stroke(rect.insetBy(dx: 0.75, dy: 0.75))
-
-        // 5. 8 resize handles once selection is locked.
+        // 6. Clean circular 8 resize handles once selection is locked.
         if case .selected = mode {
             drawResizeHandles(in: ctx, for: rect)
         } else if case .resizingSelection = mode {
             drawResizeHandles(in: ctx, for: rect)
         }
 
-        // 6. Crisp pixel dimension badge (`W × H` + snapped window name when hovering).
-        drawDimensionBadge(in: ctx, for: rect)
+        // 7. Minimalist `W × H` pill (plus brief secondary status ONLY when cycling levels / trimming).
+        let pxWidth = max(Int((rect.width * capture.backingScaleFactor).rounded()), 1)
+        let pxHeight = max(Int((rect.height * capture.backingScaleFactor).rounded()), 1)
+        lastDimensionBadgeRect = CompactPillBadge.draw(
+            primary: "\(pxWidth) × \(pxHeight)",
+            secondary: transientStatusBadge,
+            around: rect,
+            in: bounds,
+            context: ctx
+        )
+    }
+
+    private func drawSnapGuides(in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.setStrokeColor(SnapCastPalette.feishuBlue.withAlphaComponent(0.88).cgColor)
+        ctx.setLineWidth(SnapCastPalette.guideLineWidth)
+        ctx.setLineDash(phase: 0, lengths: [4, 3])
+        for guide in activeSnapGuides {
+            ctx.move(to: guide.startPoint)
+            ctx.addLine(to: guide.endPoint)
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
     }
 
     private func drawResizeHandles(in ctx: CGContext, for rect: CGRect) {
         for handle in ResizeHandle.allCases {
             let center = handleCenter(handle, in: rect)
+            let diameter = (hoveredHandle == handle) ? hoveredHandleSize : handleSize
             let handleRect = CGRect(
-                x: center.x - handleSize / 2,
-                y: center.y - handleSize / 2,
-                width: handleSize,
-                height: handleSize
+                x: center.x - diameter / 2,
+                y: center.y - diameter / 2,
+                width: diameter,
+                height: diameter
             )
             ctx.setFillColor(NSColor.white.cgColor)
             ctx.fillEllipse(in: handleRect)
-            ctx.setStrokeColor(feishuBlue.cgColor)
+            ctx.setStrokeColor(SnapCastPalette.feishuBlue.cgColor)
             ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: handleRect)
         }
-    }
-
-    private func drawDimensionBadge(in ctx: CGContext, for rect: CGRect) {
-        let pxWidth = max(Int((rect.width * capture.backingScaleFactor).rounded()), 1)
-        let pxHeight = max(Int((rect.height * capture.backingScaleFactor).rounded()), 1)
-
-        var text = "\(pxWidth) × \(pxHeight)"
-        if case .hovering = mode, let win = hoveredWindow {
-            let label = win.title.isEmpty ? win.ownerName : "\(win.ownerName) · \(win.title)"
-            if !label.isEmpty {
-                let truncated = label.count > 26 ? String(label.prefix(26)) + "…" : label
-                text += "  \(truncated)"
-            }
-        }
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.96)
-        ]
-        let attributed = NSAttributedString(string: text, attributes: attrs)
-        let textSize = attributed.size()
-        let padX: CGFloat = 8
-        let padY: CGFloat = 4
-        let badgeSize = CGSize(width: textSize.width + padX * 2, height: textSize.height + padY * 2)
-
-        var badgeX = rect.minX
-        var badgeY = rect.maxY + 6
-        if badgeY + badgeSize.height > bounds.maxY - 6 {
-            badgeY = max(bounds.minY + 6, rect.maxY - badgeSize.height - 6)
-            badgeX = rect.minX + 6
-        }
-        badgeX = min(max(badgeX, bounds.minX + 6), bounds.maxX - badgeSize.width - 6)
-
-        let badgeRect = CGRect(x: badgeX.rounded(), y: badgeY.rounded(), width: badgeSize.width.rounded(), height: badgeSize.height.rounded())
-        let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
-        ctx.saveGState()
-        ctx.setFillColor(NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.86).cgColor)
-        ctx.addPath(badgePath)
-        ctx.fillPath()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.addPath(badgePath)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        attributed.draw(at: NSPoint(x: badgeRect.minX + padX, y: badgeRect.minY + padY))
     }
 
     private func drawLiveAnnotationPreview(
@@ -1029,20 +1385,18 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             ctx.strokePath()
 
         case .text:
+            // Clean shadow-backed typography (no opaque box clutter during drag preview)
             let origin = CGPoint(x: item.rect.origin.x + ox, y: item.rect.origin.y + oy)
             let font = NSFont.systemFont(ofSize: item.textFontSize, weight: .bold)
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.65)
+            shadow.shadowBlurRadius = 3.0
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: NSColor(cgColor: item.color.cgColor) ?? .white
+                .foregroundColor: NSColor(cgColor: item.color.cgColor) ?? .white,
+                .shadow: shadow
             ]
-            let box = item.rect.offsetBy(dx: ox, dy: oy)
-            let bgPath = CGPath(roundedRect: box, cornerWidth: 6, cornerHeight: 6, transform: nil)
-            let bgColor = item.color.relativeLuminance < 0.35
-                ? NSColor.white.withAlphaComponent(0.88).cgColor
-                : NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.76).cgColor
-            ctx.setFillColor(bgColor)
-            ctx.addPath(bgPath)
-            ctx.fillPath()
             (item.text as NSString).draw(at: NSPoint(x: origin.x + 8, y: origin.y + 5), withAttributes: attrs)
 
         case .stepNumber:
@@ -1080,7 +1434,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 ctx.interpolationQuality = .high
                 ctx.draw(liveImg, in: selectionRect)
             } else {
-                ctx.setFillColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+                ctx.setFillColor(NSColor.white.withAlphaComponent(0.24).cgColor)
                 ctx.fill(r)
             }
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
@@ -1139,46 +1493,138 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         ctx.fillPath()
     }
 
-    // MARK: - Helpers
+    // MARK: - Boundary Engine & Mode Helpers
 
     private func updateHover(at localPoint: CGPoint) {
-        let appKitPoint = CGPoint(
-            x: capture.screen.frame.origin.x + localPoint.x,
-            y: capture.screen.frame.origin.y + localPoint.y
-        )
-        let snapped = CoordinateMapper.snapWindow(
-            at: appKitPoint,
-            windows: windows,
-            screenFrame: capture.screen.frame
-        )
-        hoveredWindow = snapped
-        if let win = snapped {
-            let localRect = CoordinateMapper.appKitRectToScreenLocal(win.appKitFrame, screenFrame: capture.screen.frame)
-            hoveredRectLocal = CoordinateMapper.clampRect(localRect, to: bounds)
+        let hierarchy = boundaryEngine.updateHover(localPoint: localPoint) { [weak self] refined in
+            guard let self else { return }
+            guard case .hovering = self.mode, !self.isSelectionLockedElsewhere, !self.isFullScreenHoverOverride else {
+                return
+            }
+            self.hoveredHierarchy = refined
+            if let candidate = refined.activeCandidate {
+                self.hoveredRectLocal = CoordinateMapper.clampRect(candidate.rectLocal, to: self.bounds)
+            }
+            self.needsDisplay = true
+        }
+
+        hoveredHierarchy = hierarchy
+        if isFullScreenHoverOverride {
+            hoveredRectLocal = bounds
+        } else if let candidate = hierarchy.activeCandidate {
+            hoveredRectLocal = CoordinateMapper.clampRect(candidate.rectLocal, to: bounds)
         } else {
             hoveredRectLocal = bounds
         }
-        magnifierView.isHidden = false
-        magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds)
+
+        syncHoverMagnifierVisibility(at: localPoint)
         needsDisplay = true
+    }
+
+    private func stepBoundaryLevel(delta: Int) {
+        isFullScreenHoverOverride = false
+        guard let candidate = boundaryEngine.stepLevel(delta: delta) else { return }
+        hoveredHierarchy = boundaryEngine.currentHierarchy
+        hoveredRectLocal = CoordinateMapper.clampRect(candidate.rectLocal, to: bounds)
+        if let label = hoveredHierarchy?.levelDisplayText {
+            flashTransientStatus(label, durationMs: 1400)
+        }
+        needsDisplay = true
+    }
+
+    private func syncHoverMagnifierVisibility(at localPoint: CGPoint) {
+        if showMagnifierOnHover || isOptionHeld {
+            showPrecisionMagnifier(at: localPoint)
+        } else {
+            magnifierView.isHidden = true
+        }
+    }
+
+    private func showPrecisionMagnifier(at localPoint: CGPoint) {
+        magnifierView.isHidden = false
+        var avoid: [CGRect] = []
+        if let rect = currentHighlightRect(), rect.width >= 1, rect.height >= 1 {
+            let pxWidth = max(Int((rect.width * capture.backingScaleFactor).rounded()), 1)
+            let pxHeight = max(Int((rect.height * capture.backingScaleFactor).rounded()), 1)
+            let badgeRect = CompactPillBadge.layoutRect(
+                primary: "\(pxWidth) × \(pxHeight)",
+                secondary: transientStatusBadge,
+                around: rect,
+                in: bounds
+            )
+            avoid.append(badgeRect)
+        } else if !lastDimensionBadgeRect.isEmpty {
+            avoid.append(lastDimensionBadgeRect)
+        }
+        magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds, avoidRects: avoid)
+    }
+
+    private func flashTransientStatus(_ text: String, durationMs: Int) {
+        transientStatusClearTask?.cancel()
+        transientStatusBadge = text
+        needsDisplay = true
+        transientStatusClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(durationMs))
+            guard !Task.isCancelled else { return }
+            self?.transientStatusBadge = nil
+            self?.needsDisplay = true
+        }
     }
 
     private func lockSelection(_ rect: CGRect) {
         selectionRect = rect
         mode = .selected
-        hoveredWindow = nil
+        hoveredHierarchy = nil
         hoveredRectLocal = nil
+        isFullScreenHoverOverride = false
+        activeSnapGuides = []
         magnifierView.isHidden = true
         invalidateRenderCache()
         syncToolbarState()
-        showAndPositionToolbar()
+        showAndPositionToolbar(animated: true)
         delegate?.overlayViewDidLockSelection(self)
         needsDisplay = true
     }
 
-    private func showAndPositionToolbar() {
-        toolbarView.isHidden = false
+    private func resetToHoverMode() {
+        cancelActiveTextField()
+        _ = toolbarView.dismissTransientPopovers()
+        mode = .hovering
+        selectionRect = .zero
+        previousNonFullSelectionRect = nil
+        document = AnnotationDocument()
+        activeTool = .select
+        selectedAnnotationID = nil
+        draftAnnotation = nil
+        hoveredHandle = nil
+        activeSnapGuides = []
+        boundaryEngine.resetMagneticStickyState()
+        cachedSelectionImage = nil
+        cachedSelectionItems = []
+        cachedDraftFilterImage = nil
+        toolbarView.isHidden = true
+        magnifierView.isHidden = true
+        delegate?.overlayViewDidClearSelection(self)
+
+        let localMouse = currentMouseLocal ?? {
+            let pt = NSEvent.mouseLocation
+            return CGPoint(x: pt.x - capture.screen.frame.origin.x, y: pt.y - capture.screen.frame.origin.y)
+        }()
+        if bounds.contains(localMouse) {
+            updateHover(at: localMouse)
+        }
+        NSCursor.crosshair.set()
+        needsDisplay = true
+    }
+
+    private func showAndPositionToolbar(animated: Bool) {
         toolbarView.position(around: selectionRect, in: bounds)
+        if animated {
+            toolbarView.revealAnimated()
+        } else {
+            toolbarView.isHidden = false
+            toolbarView.alphaValue = 1
+        }
     }
 
     private func syncToolbarState() {
@@ -1189,6 +1635,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             canUndo: document.canUndo,
             canRedo: document.canRedo
         )
+    }
+
+    private func syncModifiers(from event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        isOptionHeld = flags.contains(.option)
+        isShiftHeld = flags.contains(.shift)
+        isCommandHeld = flags.contains(.command)
     }
 
     private func invalidateRenderCache(excludingAnnotationID: UUID? = nil) {
@@ -1214,7 +1667,6 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             cachedSelectionImage = nil
             return
         }
-        // When dragging an annotation, keep the pre-filtered cache so the moving item isn't drawn twice.
         if case .movingAnnotation = mode {
             return
         }
@@ -1224,13 +1676,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             cachedSelectionRect = selectionRect
             return
         }
+        let renderItems = effectiveItemsForRender()
         if cachedSelectionImage != nil,
            cachedSelectionRect == selectionRect,
-           cachedSelectionItems == effectiveItemsForRender()
+           cachedSelectionItems == renderItems
         {
             return
         }
-        let renderItems = effectiveItemsForRender()
         cachedSelectionRect = selectionRect
         cachedSelectionItems = renderItems
         cachedSelectionImage = AnnotationRenderer.render(
@@ -1300,7 +1752,25 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private func updateDraftAnnotation(start: CGPoint, current: CGPoint) {
         guard let existing = draftAnnotation else { return }
         switch existing.tool {
-        case .rect, .ellipse, .mosaic, .blur:
+        case .rect, .ellipse:
+            let r = isShiftHeld
+                ? squareConstrainedRect(anchor: start, current: current)
+                : normalizedRect(from: start, to: current)
+            draftAnnotation = AnnotationItem(
+                id: existing.id,
+                tool: existing.tool,
+                rect: r,
+                startPoint: start,
+                endPoint: CGPoint(x: r.maxX, y: r.maxY),
+                points: [],
+                color: existing.color,
+                lineWidth: existing.lineWidth,
+                text: "",
+                stepNumber: 0,
+                mosaicScale: existing.mosaicScale
+            )
+
+        case .mosaic, .blur:
             let r = normalizedRect(from: start, to: current)
             draftAnnotation = AnnotationItem(
                 id: existing.id,
@@ -1317,13 +1787,14 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             )
 
         case .arrow:
-            let r = normalizedRect(from: start, to: current)
+            let constrainedEnd = isShiftHeld ? snap45DegreeEndpoint(from: start, to: current) : current
+            let r = normalizedRect(from: start, to: constrainedEnd)
             draftAnnotation = AnnotationItem(
                 id: existing.id,
                 tool: .arrow,
                 rect: r,
                 startPoint: start,
-                endPoint: current,
+                endPoint: constrainedEnd,
                 points: [],
                 color: existing.color,
                 lineWidth: existing.lineWidth,
@@ -1361,6 +1832,54 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func squareConstrainedRect(anchor: CGPoint, current: CGPoint) -> CGRect {
+        let dx = current.x - anchor.x
+        let dy = current.y - anchor.y
+        let side = max(abs(dx), abs(dy))
+        let endX = anchor.x + (dx >= 0 ? side : -side)
+        let endY = anchor.y + (dy >= 0 ? side : -side)
+        return normalizedRect(from: anchor, to: CGPoint(x: endX, y: endY))
+    }
+
+    private func snap45DegreeEndpoint(from start: CGPoint, to end: CGPoint) -> CGPoint {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let dist = hypot(dx, dy)
+        guard dist > 1 else { return end }
+        let angle = atan2(dy, dx)
+        let step = CGFloat.pi / 4.0
+        let snappedAngle = (angle / step).rounded() * step
+        return CGPoint(
+            x: start.x + cos(snappedAngle) * dist,
+            y: start.y + sin(snappedAngle) * dist
+        )
+    }
+
+    private func aspectConstrainedResize(initialRect: CGRect, candidate: CGRect, handle: ResizeHandle) -> CGRect {
+        let aspect = max(initialRect.width, 1) / max(initialRect.height, 1)
+        let targetW = max(candidate.width, candidate.height * aspect)
+        let targetH = targetW / aspect
+        var result = candidate
+        switch handle {
+        case .topLeft:
+            result.origin.x = initialRect.maxX - targetW
+            result.origin.y = initialRect.minY
+        case .topRight:
+            result.origin.x = initialRect.minX
+            result.origin.y = initialRect.minY
+        case .bottomLeft:
+            result.origin.x = initialRect.maxX - targetW
+            result.origin.y = initialRect.maxY - targetH
+        case .bottomRight:
+            result.origin.x = initialRect.minX
+            result.origin.y = initialRect.maxY - targetH
+        default:
+            return candidate
+        }
+        result.size = CGSize(width: targetW, height: targetH)
+        return result
+    }
+
     private func isValidAnnotation(_ item: AnnotationItem) -> Bool {
         switch item.tool {
         case .rect, .ellipse, .mosaic, .blur:
@@ -1376,10 +1895,6 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .select:
             return false
         }
-    }
-
-    private func offsetAnnotationItem(_ item: AnnotationItem, by delta: CGSize) -> AnnotationItem {
-        item.translated(dx: delta.width, dy: delta.height)
     }
 
     private func selectionBoundingBox(for item: AnnotationItem) -> CGRect {
@@ -1481,7 +1996,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func updateCursorForSelectedMode(at localPoint: CGPoint) {
-        if !toolbarView.isHidden && toolbarView.frame.contains(localPoint) {
+        if toolbarView.containsInteractivePoint(localPoint) {
             NSCursor.arrow.set()
             return
         }
@@ -1500,7 +2015,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             NSCursor.arrow.set()
             return
         }
-        switch activeTool {
+        let effectiveTool: AnnotationTool = isCommandHeld ? .select : activeTool
+        switch effectiveTool {
         case .select:
             let selPoint = viewToSelectionPoint(localPoint)
             if document.hitTest(point: selPoint, tolerance: 8.0) != nil {

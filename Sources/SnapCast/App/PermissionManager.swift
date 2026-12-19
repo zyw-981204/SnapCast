@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -27,6 +28,13 @@ public enum PermissionManager {
     @discardableResult
     public static func requestScreenCapturePermission() -> Bool {
         CGRequestScreenCaptureAccess()
+    }
+
+    /// Silently queries Accessibility trust without ever displaying a macOS permission prompt.
+    public static func hasAccessibilityPermission() -> Bool {
+        // Equivalent to kAXTrustedCheckOptionPrompt: false (literal avoids Swift 6 non-Sendable C global).
+        let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
     }
 
     public static func microphonePermissionStatus() -> MicrophonePermissionStatus {
@@ -62,6 +70,14 @@ public enum PermissionManager {
     public static func openScreenCaptureSettings() {
         guard let url = URL(
             string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @MainActor
+    public static func openAccessibilitySettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         ) else { return }
         NSWorkspace.shared.open(url)
     }

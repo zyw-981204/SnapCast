@@ -18,11 +18,28 @@ public enum ToastStyle: Sendable {
 
     var accentColor: Color {
         switch self {
-        case .success: return Color(red: 0.22, green: 0.84, blue: 0.48)
-        case .info: return Color(red: 0.32, green: 0.68, blue: 1.0)
-        case .warning: return Color(red: 1.0, green: 0.72, blue: 0.22)
-        case .error: return Color(red: 1.0, green: 0.36, blue: 0.36)
+        case .success: return Color(red: 0.20, green: 0.78, blue: 0.35)
+        case .info: return Color(red: 0.20, green: 0.44, blue: 1.0) // #3370FF
+        case .warning: return Color(red: 1.0, green: 0.62, blue: 0.04)
+        case .error: return Color(red: 0.96, green: 0.29, blue: 0.27) // #F54A45
         }
+    }
+}
+
+private struct HUDVisualEffectView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.wantsLayer = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .hudWindow
+        nsView.blendingMode = .behindWindow
+        nsView.state = .active
     }
 }
 
@@ -31,28 +48,28 @@ private struct ToastBannerView: View {
     let style: ToastStyle
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: style.symbolName)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(style.accentColor)
 
             Text(message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
-                .lineLimit(2)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background(
-            Capsule(style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.92)))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                )
+            HUDVisualEffectView()
+                .clipShape(Capsule(style: .continuous))
         )
-        .shadow(color: .black.opacity(0.32), radius: 12, x: 0, y: 6)
-        .padding(12)
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 4)
+        .padding(10)
     }
 }
 
@@ -62,16 +79,19 @@ public final class ToastHUD {
 
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
+    private var presentationToken: UInt64 = 0
 
     private init() {}
 
     public func show(
         _ message: String,
         style: ToastStyle = .success,
-        duration: TimeInterval = 2.2
+        duration: TimeInterval = 0.9
     ) {
         dismissTask?.cancel()
         dismissTask = nil
+        presentationToken &+= 1
+        let activeToken = presentationToken
 
         let contentView = NSHostingView(rootView: ToastBannerView(message: message, style: style))
         contentView.layoutSubtreeIfNeeded()
@@ -80,8 +100,9 @@ public final class ToastHUD {
         let targetScreen = screenForCursor() ?? NSScreen.main ?? NSScreen.screens.first
         let screenFrame = targetScreen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
 
+        // Bottom-center floating glass capsule that never covers browser tabs or top toolbars.
         let originX = screenFrame.midX - size.width / 2
-        let originY = screenFrame.maxY - size.height - 28
+        let originY = screenFrame.minY + 42
         let frame = CGRect(origin: CGPoint(x: originX, y: originY), size: size)
 
         let panel = self.panel ?? makePanel()
@@ -92,27 +113,35 @@ public final class ToastHUD {
         panel.orderFrontRegardless()
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
         }
 
-        let holdNanos = UInt64(max(0.5, duration) * 1_000_000_000)
+        let holdNanos = UInt64(max(0.45, duration) * 1_000_000_000)
         dismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: holdNanos)
-            guard !Task.isCancelled else { return }
-            self?.dismiss()
+            guard !Task.isCancelled, let self, self.presentationToken == activeToken else { return }
+            self.dismiss(expectedToken: activeToken)
         }
     }
 
     public func dismiss() {
+        presentationToken &+= 1
+        dismiss(expectedToken: presentationToken)
+    }
+
+    private func dismiss(expectedToken: UInt64) {
         dismissTask?.cancel()
         dismissTask = nil
         guard let panel else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
-        }, completionHandler: {
+        }, completionHandler: { [weak self] in
             Task { @MainActor in
+                guard let self, self.presentationToken == expectedToken else { return }
                 panel.orderOut(nil)
             }
         })

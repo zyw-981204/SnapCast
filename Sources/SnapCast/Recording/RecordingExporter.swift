@@ -404,9 +404,14 @@ public enum RecordingExporter {
         }
         writer.startSession(atSourceTime: timeRange.start)
 
-        // Pump video and audio on dedicated queues with strict single-completion coordination
-        // encapsulated in an `@unchecked Sendable` coordinator so Swift 6 emits zero capture warnings.
+        // Pump video and audio on dedicated queues with strict at-most-once per-track completion
+        // and immediate fail-fast cancellation encapsulated in an `@unchecked Sendable` coordinator.
         final class TranscodePump: @unchecked Sendable {
+            private enum TrackKind {
+                case video
+                case audio
+            }
+
             let reader: AVAssetReader
             let writer: AVAssetWriter
             let videoOutput: AVAssetReaderTrackOutput
@@ -415,9 +420,9 @@ public enum RecordingExporter {
             let audioInput: AVAssetWriterInput?
 
             private let lock = NSLock()
-            private var remainingTracks: Int
+            private var videoCompleted = false
+            private var audioCompleted: Bool
             private var finished = false
-            private var failure: Error?
             private var continuation: CheckedContinuation<Void, Error>?
 
             init(
@@ -434,7 +439,7 @@ public enum RecordingExporter {
                 self.videoInput = videoInput
                 self.audioOutput = audioOutput
                 self.audioInput = audioInput
-                self.remainingTracks = (audioOutput != nil && audioInput != nil) ? 2 : 1
+                self.audioCompleted = (audioOutput == nil || audioInput == nil)
             }
 
             func run() async throws {
@@ -457,18 +462,29 @@ public enum RecordingExporter {
                 }
             }
 
+            private func isTrackActive(_ kind: TrackKind) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if finished { return false }
+                switch kind {
+                case .video: return !videoCompleted
+                case .audio: return !audioCompleted
+                }
+            }
+
             private func pumpVideo() {
-                while videoInput.isReadyForMoreMediaData {
+                while isTrackActive(.video), videoInput.isReadyForMoreMediaData {
                     if reader.status != .reading {
                         videoInput.markAsFinished()
-                        completeTrack(nil)
+                        completeTrack(.video, error: nil)
                         return
                     }
                     if let sample = videoOutput.copyNextSampleBuffer() {
                         if !videoInput.append(sample) {
                             videoInput.markAsFinished()
                             completeTrack(
-                                RecordingExportError.exportFailed(
+                                .video,
+                                error: RecordingExportError.exportFailed(
                                     writer.error?.localizedDescription ?? "写入视频帧失败。"
                                 )
                             )
@@ -476,7 +492,7 @@ public enum RecordingExporter {
                         }
                     } else {
                         videoInput.markAsFinished()
-                        completeTrack(nil)
+                        completeTrack(.video, error: nil)
                         return
                     }
                 }
@@ -484,20 +500,21 @@ public enum RecordingExporter {
 
             private func pumpAudio() {
                 guard let aInput = audioInput, let aOutput = audioOutput else {
-                    completeTrack(nil)
+                    completeTrack(.audio, error: nil)
                     return
                 }
-                while aInput.isReadyForMoreMediaData {
+                while isTrackActive(.audio), aInput.isReadyForMoreMediaData {
                     if reader.status != .reading {
                         aInput.markAsFinished()
-                        completeTrack(nil)
+                        completeTrack(.audio, error: nil)
                         return
                     }
                     if let sample = aOutput.copyNextSampleBuffer() {
                         if !aInput.append(sample) {
                             aInput.markAsFinished()
                             completeTrack(
-                                RecordingExportError.exportFailed(
+                                .audio,
+                                error: RecordingExportError.exportFailed(
                                     writer.error?.localizedDescription ?? "写入音频帧失败。"
                                 )
                             )
@@ -505,41 +522,68 @@ public enum RecordingExporter {
                         }
                     } else {
                         aInput.markAsFinished()
-                        completeTrack(nil)
+                        completeTrack(.audio, error: nil)
                         return
                     }
                 }
             }
 
-            private func completeTrack(_ trackError: Error?) {
-                let shouldFinish: Bool
-                let finalError: Error?
+            private func completeTrack(_ kind: TrackKind, error trackError: Error?) {
+                let failFastError: Error?
+                let allTracksDone: Bool
                 let cont: CheckedContinuation<Void, Error>?
 
                 lock.lock()
-                if let trackError, failure == nil {
-                    failure = trackError
+                if finished {
+                    lock.unlock()
+                    return
                 }
-                remainingTracks -= 1
-                shouldFinish = (remainingTracks <= 0 && !finished)
-                if shouldFinish {
+
+                switch kind {
+                case .video:
+                    if videoCompleted {
+                        lock.unlock()
+                        return
+                    }
+                    videoCompleted = true
+                case .audio:
+                    if audioCompleted {
+                        lock.unlock()
+                        return
+                    }
+                    audioCompleted = true
+                }
+
+                if let trackError {
+                    // Fail fast immediately so a stalled sibling track can never hang the export.
                     finished = true
+                    failFastError = trackError
+                    allTracksDone = false
+                    cont = continuation
+                    continuation = nil
+                } else if videoCompleted && audioCompleted {
+                    finished = true
+                    failFastError = nil
+                    allTracksDone = true
                     cont = continuation
                     continuation = nil
                 } else {
+                    failFastError = nil
+                    allTracksDone = false
                     cont = nil
                 }
-                finalError = failure
                 lock.unlock()
 
-                guard shouldFinish, let cont else { return }
-
-                if let finalError {
+                if let failFastError, let cont {
+                    videoInput.markAsFinished()
+                    audioInput?.markAsFinished()
                     reader.cancelReading()
                     writer.cancelWriting()
-                    cont.resume(throwing: finalError)
+                    cont.resume(throwing: failFastError)
                     return
                 }
+
+                guard allTracksDone, let cont else { return }
 
                 if reader.status == .failed {
                     writer.cancelWriting()

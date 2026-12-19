@@ -1481,9 +1481,9 @@ private struct RecordingTrimTimelineBar: View {
                         .frame(width: handleWidth, height: geo.size.height)
                         .offset(x: startX - handleWidth)
                         .gesture(
-                            DragGesture(minimumDistance: 0)
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("trimTimeline"))
                                 .onChanged { value in
-                                    let rawFrac = Double((value.location.x - handleWidth) / usableW)
+                                    let rawFrac = Double((value.location.x - handleWidth * 0.5) / usableW)
                                     let maxAllowed = viewModel.trimEndFraction - viewModel.minimumSpanFraction
                                     let clamped = max(0.0, min(maxAllowed, rawFrac))
                                     viewModel.trimStartFraction = clamped
@@ -1499,9 +1499,9 @@ private struct RecordingTrimTimelineBar: View {
                         .frame(width: handleWidth, height: geo.size.height)
                         .offset(x: endX)
                         .gesture(
-                            DragGesture(minimumDistance: 0)
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("trimTimeline"))
                                 .onChanged { value in
-                                    let rawFrac = Double((value.location.x - handleWidth) / usableW)
+                                    let rawFrac = Double((value.location.x - handleWidth * 1.5) / usableW)
                                     let minAllowed = viewModel.trimStartFraction + viewModel.minimumSpanFraction
                                     let clamped = max(minAllowed, min(1.0, rawFrac))
                                     viewModel.trimEndFraction = clamped
@@ -1512,6 +1512,7 @@ private struct RecordingTrimTimelineBar: View {
                                 }
                         )
                 }
+                .coordinateSpace(name: "trimTimeline")
             }
             .frame(height: 30)
         }

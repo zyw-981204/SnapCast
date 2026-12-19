@@ -1,0 +1,335 @@
+import AppKit
+import Foundation
+import SnapCastCore
+
+@MainActor
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
+
+    private var settings: SnapCastSettings = .load()
+    private var recentExports: [URL] = []
+
+    private let hotKeyManager = HotKeyManager()
+    private var screenshotCoordinator: ScreenshotSessionCoordinator?
+    private var recordingCoordinator: RecordingSessionCoordinator?
+    private var preferencesController: PreferencesWindowController?
+
+    public override init() {
+        super.init()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        loadInitialRecentExports()
+        setupCoordinators()
+        setupStatusBarItem()
+        setupGlobalHotKeys()
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        hotKeyManager.unregisterAll()
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    // MARK: - Setup
+
+    private func setupCoordinators() {
+        let recorder = RecordingSessionCoordinator(
+            settingsProvider: { [weak self] in
+                self?.settings ?? .load()
+            },
+            settingsUpdater: { [weak self] updated in
+                self?.settings = updated
+                self?.preferencesController?.syncSettings(updated)
+            },
+            onExportCompleted: { [weak self] url, message in
+                self?.handleExportCompleted(url: url, message: message)
+            },
+            onFileDeleted: { [weak self] deletedURL in
+                self?.recentExports.removeAll { $0 == deletedURL }
+            },
+            onShowToast: { message, style in
+                ToastHUD.shared.show(message, style: style)
+            },
+            onRecordingStateChanged: { [weak self] isRecording in
+                self?.updateStatusItemAppearance(isRecording: isRecording)
+            }
+        )
+        self.recordingCoordinator = recorder
+
+        let screenshotter = ScreenshotSessionCoordinator(
+            settingsProvider: { [weak self] in
+                self?.settings ?? .load()
+            },
+            onSwitchToRecord: { [weak self] globalRect, screen in
+                self?.recordingCoordinator?.startRecordingSelection(
+                    initialRect: globalRect,
+                    initialScreen: screen
+                )
+            },
+            onExportCompleted: { [weak self] url, message in
+                self?.handleExportCompleted(url: url, message: message)
+            }
+        )
+        self.screenshotCoordinator = screenshotter
+    }
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        self.statusItem = item
+        updateStatusItemAppearance(isRecording: false)
+
+        let menu = NSMenu(title: "SnapCast")
+        menu.delegate = self
+        menu.autoenablesItems = false
+        self.statusMenu = menu
+        item.menu = menu
+    }
+
+    private func updateStatusItemAppearance(isRecording: Bool) {
+        guard let button = statusItem?.button else { return }
+        if isRecording {
+            if let img = NSImage(
+                systemSymbolName: "record.circle.fill",
+                accessibilityDescription: "SnapCast 正在录屏"
+            ) {
+                let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
+                button.image = img.withSymbolConfiguration(config)
+                button.image?.isTemplate = false
+            }
+            button.toolTip = "SnapCast — 正在录屏（按 ⌥⇧R 停止）"
+        } else {
+            if let img = NSImage(
+                systemSymbolName: "camera.viewfinder",
+                accessibilityDescription: "SnapCast"
+            ) {
+                img.isTemplate = true
+                button.image = img
+            }
+            button.toolTip = "SnapCast — 截图 (⌘⇧A) · 录屏 (⌥⇧R)"
+        }
+    }
+
+    private func setupGlobalHotKeys() {
+        hotKeyManager.registerDefaultHotKeys { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .screenshot:
+                self.triggerScreenshot()
+            case .record:
+                self.triggerRecording()
+            }
+        }
+    }
+
+    // MARK: - NSMenuDelegate
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let screenshotItem = NSMenuItem(
+            title: "截图与标注",
+            action: #selector(menuActionScreenshot),
+            keyEquivalent: "a"
+        )
+        screenshotItem.keyEquivalentModifierMask = [.command, .shift]
+        screenshotItem.target = self
+        screenshotItem.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil)
+        menu.addItem(screenshotItem)
+
+        let isRecording = recordingCoordinator?.isRecording == true
+        let recordItem = NSMenuItem(
+            title: isRecording ? "停止当前录屏" : "屏幕录制（MP4 / GIF）",
+            action: #selector(menuActionRecord),
+            keyEquivalent: "r"
+        )
+        recordItem.keyEquivalentModifierMask = [.option, .shift]
+        recordItem.target = self
+        recordItem.image = NSImage(
+            systemSymbolName: isRecording ? "stop.circle.fill" : "record.circle",
+            accessibilityDescription: nil
+        )
+        menu.addItem(recordItem)
+
+        menu.addItem(.separator())
+
+        // Recent Exports submenu
+        let recentParent = NSMenuItem(title: "最近导出", action: nil, keyEquivalent: "")
+        recentParent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+        let recentSubmenu = NSMenu(title: "最近导出")
+        let existingRecent = recentExports.filter { FileManager.default.fileExists(atPath: $0.path) }
+        recentExports = existingRecent
+
+        if existingRecent.isEmpty {
+            let emptyItem = NSMenuItem(title: "暂无最近导出文件", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            recentSubmenu.addItem(emptyItem)
+        } else {
+            for url in existingRecent.prefix(10) {
+                let item = NSMenuItem(
+                    title: url.lastPathComponent,
+                    action: #selector(menuActionRevealRecentFile(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = url
+                let ext = url.pathExtension.lowercased()
+                let symbol = (ext == "mp4" || ext == "mov")
+                    ? "film"
+                    : (ext == "gif" ? "sparkles.rectangle.stack" : "photo")
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                recentSubmenu.addItem(item)
+            }
+            recentSubmenu.addItem(.separator())
+            let clearItem = NSMenuItem(
+                title: "清空最近记录",
+                action: #selector(menuActionClearRecent),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            recentSubmenu.addItem(clearItem)
+        }
+        recentParent.submenu = recentSubmenu
+        menu.addItem(recentParent)
+
+        let openDirItem = NSMenuItem(
+            title: "打开保存目录",
+            action: #selector(menuActionOpenSaveDirectory),
+            keyEquivalent: ""
+        )
+        openDirItem.target = self
+        openDirItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        menu.addItem(openDirItem)
+
+        menu.addItem(.separator())
+
+        let prefsItem = NSMenuItem(
+            title: "权限与偏好设置...",
+            action: #selector(menuActionOpenPreferences),
+            keyEquivalent: ","
+        )
+        prefsItem.keyEquivalentModifierMask = [.command]
+        prefsItem.target = self
+        prefsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        menu.addItem(prefsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出 SnapCast",
+            action: #selector(menuActionQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = self
+        menu.addItem(quitItem)
+    }
+
+    // MARK: - Actions
+
+    private func triggerScreenshot() {
+        if recordingCoordinator?.isInSelectionOrCountdown == true {
+            recordingCoordinator?.cancelSession()
+        }
+        if !PermissionManager.hasScreenCapturePermission() {
+            PermissionManager.requestScreenCapturePermission()
+            ToastHUD.shared.show("请先授予屏幕录制权限，授权后重新触发截图", style: .warning)
+            PermissionManager.openScreenCaptureSettings()
+            return
+        }
+        screenshotCoordinator?.startScreenshotSession()
+    }
+
+    private func triggerRecording() {
+        screenshotCoordinator?.cancelSession()
+        recordingCoordinator?.startRecordingSelection()
+    }
+
+    private func handleExportCompleted(url: URL?, message: String) {
+        if let url {
+            recentExports.removeAll { $0 == url }
+            recentExports.insert(url, at: 0)
+            if recentExports.count > 12 {
+                recentExports = Array(recentExports.prefix(12))
+            }
+        }
+        if !message.isEmpty {
+            ToastHUD.shared.show(message, style: .success)
+        }
+    }
+
+    private func loadInitialRecentExports() {
+        let expanded = (settings.saveDirectoryPath as NSString).expandingTildeInPath
+        let dirURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let allowedExts: Set<String> = ["png", "jpg", "jpeg", "mp4", "gif"]
+        let sorted = entries
+            .filter { allowedExts.contains($0.pathExtension.lowercased()) }
+            .sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+
+        recentExports = Array(sorted.prefix(10))
+    }
+
+    @objc private func menuActionScreenshot() {
+        triggerScreenshot()
+    }
+
+    @objc private func menuActionRecord() {
+        triggerRecording()
+    }
+
+    @objc private func menuActionRevealRecentFile(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            ToastHUD.shared.show("文件已不存在：\(url.lastPathComponent)", style: .warning)
+            recentExports.removeAll { $0 == url }
+        }
+    }
+
+    @objc private func menuActionClearRecent() {
+        recentExports.removeAll()
+    }
+
+    @objc private func menuActionOpenSaveDirectory() {
+        do {
+            let dirURL = try settings.ensureSaveDirectoryURL()
+            NSWorkspace.shared.open(dirURL)
+        } catch {
+            ToastHUD.shared.show("无法打开保存目录：\(error.localizedDescription)", style: .error)
+        }
+    }
+
+    @objc private func menuActionOpenPreferences() {
+        if preferencesController == nil {
+            preferencesController = PreferencesWindowController(
+                settings: settings,
+                onSettingsChanged: { [weak self] updated in
+                    self?.settings = updated
+                }
+            )
+        }
+        preferencesController?.syncSettings(settings)
+        preferencesController?.present()
+    }
+
+    @objc private func menuActionQuit() {
+        NSApp.terminate(nil)
+    }
+}

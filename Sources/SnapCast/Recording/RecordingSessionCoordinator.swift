@@ -209,6 +209,26 @@ public final class RecordingSessionCoordinator {
                     : "录屏已保存：\(result.url.lastPathComponent)"
                 self.onExportCompleted(result.url, toastMsg)
 
+                // Record completed recording into local CaptureHistoryStore off MainActor.
+                let recordedURL = result.url
+                let recordedFormat = result.format
+                let recordedDuration = result.duration
+                let recordedPixelSize = result.pixelSize
+                Task.detached(priority: .utility) {
+                    let thumb = await RecordingThumbnailLoader.loadThumbnail(
+                        url: recordedURL,
+                        format: recordedFormat,
+                        maxPixels: 320
+                    )
+                    _ = try? await CaptureHistoryStore.shared.recordRecording(
+                        url: recordedURL,
+                        durationSeconds: recordedDuration,
+                        pixelWidth: Int(recordedPixelSize.width),
+                        pixelHeight: Int(recordedPixelSize.height),
+                        thumbnail: thumb
+                    )
+                }
+
                 let quickCard = RecordingQuickOverlayController(
                     result: result,
                     screen: recordingScreen,
@@ -221,6 +241,9 @@ public final class RecordingSessionCoordinator {
                             },
                             onShowToast: { [weak self] msg, style in
                                 self?.onShowToast(msg, style)
+                            },
+                            onExportCreated: { [weak self] exportedURL, _ in
+                                self?.onExportCompleted(exportedURL, "")
                             }
                         )
                         preview.present()

@@ -241,6 +241,73 @@ private func runSmokeTests() async throws {
         throw SmokeTestError.checkFailed("VisionOCRService did not recognize expected text; got: '\(ocrResult.fullText)'")
     }
     print("[PASS] VisionOCRService (recognized: \"\(ocrResult.fullText.replacingOccurrences(of: "\n", with: " "))\")")
+
+    // 8. PrivacyBoundaryDetector (synthetic mock patterns + URL value-only masking) + AnnotationDocument.addBatch
+    let mockText = "key=sk-testmock0123456789abcdefABCDEF id=11010519491231002X mail=demo.user@example.test url=https://api.example.test/v1?token=mockTok_9876543210abc&page=1 ip=192.168.10.42"
+    let sensitiveMatches = PrivacyBoundaryDetector.detectSensitiveRanges(in: mockText)
+    let matchedCategories = Set(sensitiveMatches.map(\.category))
+    let requiredCategories: Set<PrivacyCategory> = [.apiKey, .idCard, .email, .urlSecret, .privateIP]
+    guard requiredCategories.isSubset(of: matchedCategories) else {
+        throw SmokeTestError.checkFailed("PrivacyBoundaryDetector missing expected categories: got \(matchedCategories)")
+    }
+    guard let urlSecretMatch = sensitiveMatches.first(where: { $0.category == .urlSecret }) else {
+        throw SmokeTestError.checkFailed("PrivacyBoundaryDetector missing .urlSecret match")
+    }
+    let urlSecretSlice = String(mockText[urlSecretMatch.range])
+    guard urlSecretSlice == "mockTok_9876543210abc" else {
+        throw SmokeTestError.checkFailed("PrivacyBoundaryDetector .urlSecret should mask value only, got '\(urlSecretSlice)'")
+    }
+    var batchDoc = AnnotationDocument()
+    let batchHits = [
+        PrivacyHit(category: .apiKey, localRect: CGRect(x: 10, y: 10, width: 80, height: 20)),
+        PrivacyHit(category: .email, localRect: CGRect(x: 10, y: 40, width: 90, height: 20))
+    ]
+    let batchAnnotations = PrivacyBoundaryDetector.makeRedactionAnnotations(from: batchHits)
+    batchDoc.addBatch(batchAnnotations)
+    guard batchDoc.items.count == 2 else {
+        throw SmokeTestError.checkFailed("AnnotationDocument.addBatch did not append 2 items")
+    }
+    batchDoc.undo()
+    guard batchDoc.items.isEmpty else {
+        throw SmokeTestError.checkFailed("AnnotationDocument.addBatch single-step undo failed")
+    }
+    print("[PASS] PrivacyBoundaryDetector & AnnotationDocument.addBatch (\(sensitiveMatches.count) synthetic matches, URL value-only & 1-step undo verified)")
+
+    // 9. BeautifyRenderer (.ocean + .autoDominant with window chrome)
+    let oceanConfig = BeautifyConfig(preset: .ocean, padding: 32, cornerRadius: 12)
+    let autoConfig = BeautifyConfig(preset: .autoDominant, padding: 24, cornerRadius: 10, showWindowChrome: true)
+    guard let oceanImg = BeautifyRenderer.render(image: cardImage, config: oceanConfig),
+          oceanImg.width > cardImage.width,
+          oceanImg.height > cardImage.height else {
+        throw SmokeTestError.checkFailed("BeautifyRenderer.render(.ocean) returned nil or invalid dimensions")
+    }
+    guard let autoImg = BeautifyRenderer.render(image: cardImage, config: autoConfig),
+          autoImg.width > cardImage.width,
+          autoImg.height > cardImage.height else {
+        throw SmokeTestError.checkFailed("BeautifyRenderer.render(.autoDominant) returned nil or invalid dimensions")
+    }
+    print("[PASS] BeautifyRenderer (.ocean=\(oceanImg.width)x\(oceanImg.height), .autoDominant+chrome=\(autoImg.width)x\(autoImg.height))")
+
+    // 10. CaptureHistoryStore (temp-dir record + reload + maxEntries ring-buffer prune)
+    let tempHistoryDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("snapcast-smoke-history-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHistoryDir) }
+
+    let historyStore = CaptureHistoryStore(baseDirectory: tempHistoryDir, maxEntries: 2)
+    _ = try await historyStore.recordScreenshot(image: frame1, savedURL: nil, annotations: nil)
+    _ = try await historyStore.recordScreenshot(image: frame2, savedURL: nil, annotations: nil)
+    _ = try await historyStore.recordScreenshot(image: cardImage, savedURL: nil, annotations: nil)
+    let afterPrune = await historyStore.loadEntries()
+    guard afterPrune.count == 2 else {
+        throw SmokeTestError.checkFailed("CaptureHistoryStore did not prune to maxEntries=2 (got \(afterPrune.count))")
+    }
+    let reloadedStore = CaptureHistoryStore(baseDirectory: tempHistoryDir, maxEntries: 2)
+    let reloadedEntries = await reloadedStore.loadEntries()
+    guard reloadedEntries.count == 2, reloadedEntries[0].pixelWidth == cardImage.width else {
+        throw SmokeTestError.checkFailed("CaptureHistoryStore reload persistence verification failed")
+    }
+    print("[PASS] CaptureHistoryStore (recorded 3 -> pruned to \(reloadedEntries.count), disk reload verified)")
+
     print("[PASS] All SnapCast smoke tests succeeded.")
 }
 

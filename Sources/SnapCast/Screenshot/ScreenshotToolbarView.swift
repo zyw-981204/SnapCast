@@ -11,8 +11,12 @@ public enum ScreenshotToolbarAction: Sendable {
     case pin
     case ocr
     case switchToRecord
+    case smartRedact
+    case beautify
     case autoTrimTight
     case autoTrimPadded
+    case saveAndCopyPath
+    case copyBase64
     case save
     case cancel
     case finishCopy
@@ -648,8 +652,13 @@ public final class ScreenshotToolbarView: NSView {
     private var mainBarWidth: CGFloat = 526
     private var drawStyleWidth: CGFloat = 236
     private var privacyStyleWidth: CGFloat = 236
-    private let magicMenuWidth: CGFloat = 196
-    private let magicMenuHeight: CGFloat = 72
+    private let magicMenuWidth: CGFloat = 224
+    private let magicMenuHeight: CGFloat = 210
+
+    /// Current frame of the primary `38pt` glass toolbar pill in overlay coordinates.
+    public var mainBarFrameInOverlay: CGRect {
+        mainCapsule.frame
+    }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -989,7 +998,7 @@ public final class ScreenshotToolbarView: NSView {
 
         magicButton = ToolbarIconButton(
             symbolName: "wand.and.stars",
-            tooltip: "智能工具 · 自动裁边 (T)",
+            tooltip: "智能工具 · 脱敏 (D) / 美化 (B) / 裁边 (T)",
             hoverTintAccent: SnapCastPalette.feishuBlueActiveIcon
         ) { [weak self] in
             guard let self else { return }
@@ -1125,6 +1134,37 @@ public final class ScreenshotToolbarView: NSView {
     }
 
     private func buildMagicMenu() {
+        // AppKit coordinates: y grows upward from bottom (6pt) to top.
+        var cursorY: CGFloat = 6
+
+        let copyBase64Row = QuickActionMenuRow(
+            symbolName: "chevron.left.forwardslash.chevron.right",
+            title: "复制 Base64",
+            shortcutLabel: "",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.copyBase64)
+        }
+        copyBase64Row.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(copyBase64Row)
+        cursorY += 30
+
+        let copyPathRow = QuickActionMenuRow(
+            symbolName: "link",
+            title: "保存并复制路径",
+            shortcutLabel: "⇧↩",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.saveAndCopyPath)
+        }
+        copyPathRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(copyPathRow)
+        cursorY += 30
+
+        cursorY = addHorizontalDivider(to: magicMenuCapsule, atY: cursorY, width: magicMenuWidth)
+
         let paddedRow = QuickActionMenuRow(
             symbolName: "square.dashed",
             title: "均等留白 (+16pt)",
@@ -1134,8 +1174,9 @@ public final class ScreenshotToolbarView: NSView {
             self?.dismissTransientPopovers()
             self?.onAction?(.autoTrimPadded)
         }
-        paddedRow.frame = CGRect(x: 0, y: 6, width: magicMenuWidth, height: 30)
+        paddedRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(paddedRow)
+        cursorY += 30
 
         let tightRow = QuickActionMenuRow(
             symbolName: "crop",
@@ -1146,10 +1187,47 @@ public final class ScreenshotToolbarView: NSView {
             self?.dismissTransientPopovers()
             self?.onAction?(.autoTrimTight)
         }
-        tightRow.frame = CGRect(x: 0, y: 36, width: magicMenuWidth, height: 30)
+        tightRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
         magicMenuCapsule.addContentSubview(tightRow)
+        cursorY += 30
 
-        magicMenuCapsule.frame = CGRect(x: 0, y: 0, width: magicMenuWidth, height: magicMenuHeight)
+        cursorY = addHorizontalDivider(to: magicMenuCapsule, atY: cursorY, width: magicMenuWidth)
+
+        let beautifyRow = QuickActionMenuRow(
+            symbolName: "sparkles.rectangle.stack",
+            title: "美化背景",
+            shortcutLabel: "B",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.beautify)
+        }
+        beautifyRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(beautifyRow)
+        cursorY += 30
+
+        let smartRedactRow = QuickActionMenuRow(
+            symbolName: "shield.lefthalf.filled",
+            title: "智能脱敏",
+            shortcutLabel: "D",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.smartRedact)
+        }
+        smartRedactRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(smartRedactRow)
+        cursorY += 30 + 6
+
+        magicMenuCapsule.frame = CGRect(x: 0, y: 0, width: magicMenuWidth, height: cursorY)
+    }
+
+    private func addHorizontalDivider(to container: GlassCapsuleView, atY y: CGFloat, width: CGFloat) -> CGFloat {
+        let divider = NSView(frame: CGRect(x: 10, y: y + 4, width: width - 20, height: 1))
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = SnapCastPalette.dividerColor.cgColor
+        container.addContentSubview(divider)
+        return y + 9
     }
 
     private func addDivider(to container: GlassCapsuleView, atX x: CGFloat, height: CGFloat, barHeight: CGFloat) -> CGFloat {

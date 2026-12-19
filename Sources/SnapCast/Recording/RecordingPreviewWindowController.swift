@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import AVKit
 import AppKit
 import ImageIO
@@ -350,27 +350,7 @@ public final class RecordingQuickOverlayController {
         let url = result.url
         let format = result.format
         thumbnailTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let cgThumb: CGImage?
-            switch format {
-            case .mp4:
-                let asset = AVURLAsset(url: url)
-                let generator = AVAssetImageGenerator(asset: asset)
-                generator.appliesPreferredTrackTransform = true
-                generator.maximumSize = CGSize(width: 520, height: 320)
-                cgThumb = try? await generator.image(at: .zero).image
-            case .gif:
-                if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
-                    let options: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 520,
-                        kCGImageSourceCreateThumbnailWithTransform: true
-                    ]
-                    cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-                } else {
-                    cgThumb = nil
-                }
-            }
-
+            let cgThumb = await RecordingThumbnailLoader.loadThumbnail(url: url, format: format, maxPixels: 520)
             guard !Task.isCancelled, let cgThumb else { return }
             let image = NSImage(
                 cgImage: cgThumb,
@@ -414,6 +394,32 @@ public final class RecordingQuickOverlayController {
         onFileDeleted?(result.url)
         onShowToast?("已删除录制文件", .info)
         dismiss(animated: true)
+    }
+}
+
+/// Shared helper to extract a clean first-frame CGImage thumbnail from MP4 or GIF recordings.
+enum RecordingThumbnailLoader {
+    static func loadThumbnail(
+        url: URL,
+        format: RecordingFormat,
+        maxPixels: Int = 480
+    ) async -> CGImage? {
+        switch format {
+        case .mp4:
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
+            return try? await generator.image(at: .zero).image
+        case .gif:
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 }
 
@@ -471,7 +477,6 @@ private struct QuickOverlayCardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Thumbnail Preview Area (122pt tall, directly draggable)
             ZStack {
                 Color.black.opacity(0.45)
 
@@ -487,7 +492,6 @@ private struct QuickOverlayCardView: View {
                         .foregroundStyle(.white.opacity(0.45))
                 }
 
-                // Subtle center play/expand glyph on hover
                 if model.isHovering {
                     Circle()
                         .fill(Color.black.opacity(0.55))
@@ -501,7 +505,6 @@ private struct QuickOverlayCardView: View {
                         .transition(.opacity)
                 }
 
-                // Top badges overlay
                 VStack {
                     HStack {
                         Text(result.format == .mp4 ? "MP4" : "GIF")
@@ -546,7 +549,6 @@ private struct QuickOverlayCardView: View {
             Divider()
                 .background(Color.white.opacity(0.14))
 
-            // Bottom Strip (48pt): Info by default, crisp 4-action bar on hover
             ZStack {
                 if model.isHovering {
                     HStack(spacing: 6) {
@@ -638,26 +640,95 @@ private struct QuickCardActionButton: View {
     }
 }
 
-// MARK: - Full Recording Preview Window Controller
+// MARK: - Full Recording Preview Window Controller (Lossless Trim + <10MB + MP4→GIF Presets)
+
+@MainActor
+fileprivate final class RecordingPreviewViewModel: ObservableObject {
+    let result: RecordingResult
+    @Published var trimStartFraction: Double = 0.0
+    @Published var trimEndFraction: Double = 1.0
+    @Published var playbackFraction: Double = 0.0
+    @Published var scrubbedGIFFrame: NSImage?
+    @Published var isExporting: Bool = false
+    @Published var exportBusyLabel: String = ""
+    @Published var lastExportedURL: URL?
+
+    fileprivate var gifFrames: [CGImage] = []
+
+    var totalDuration: Double {
+        max(0.2, result.duration)
+    }
+
+    var minimumSpanFraction: Double {
+        min(0.95, max(0.02, 0.25 / totalDuration))
+    }
+
+    var isTrimmed: Bool {
+        trimStartFraction > 0.005 || trimEndFraction < 0.995
+    }
+
+    var startSeconds: Double {
+        trimStartFraction * totalDuration
+    }
+
+    var endSeconds: Double {
+        trimEndFraction * totalDuration
+    }
+
+    var trimmedDuration: Double {
+        max(0.2, endSeconds - startSeconds)
+    }
+
+    init(result: RecordingResult) {
+        self.result = result
+    }
+
+    func resetTrim() {
+        trimStartFraction = 0.0
+        trimEndFraction = 1.0
+        scrubbedGIFFrame = nil
+    }
+
+    func updateGIFFramePreview(for fraction: Double?) {
+        guard let fraction, !gifFrames.isEmpty else {
+            scrubbedGIFFrame = nil
+            return
+        }
+        let clamped = max(0.0, min(1.0, fraction))
+        let idx = min(gifFrames.count - 1, max(0, Int((clamped * Double(gifFrames.count - 1)).rounded())))
+        let cg = gifFrames[idx]
+        scrubbedGIFFrame = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+}
 
 @MainActor
 public final class RecordingPreviewWindowController: NSWindowController, NSWindowDelegate {
     private static var activeControllers: Set<RecordingPreviewWindowController> = []
 
     private let result: RecordingResult
+    private let viewModel: RecordingPreviewViewModel
     private let player: AVPlayer?
     private var endObserver: NSObjectProtocol?
+    private var timeObserverToken: Any?
+    private var exportTask: Task<Void, Never>?
+    private var gifLoadTask: Task<Void, Never>?
+
     private let onFileDeleted: ((URL) -> Void)?
     private let onShowToast: ((String, ToastStyle) -> Void)?
+    private let onExportCreated: ((URL, String) -> Void)?
 
     public init(
         result: RecordingResult,
         onFileDeleted: ((URL) -> Void)? = nil,
-        onShowToast: ((String, ToastStyle) -> Void)? = nil
+        onShowToast: ((String, ToastStyle) -> Void)? = nil,
+        onExportCreated: ((URL, String) -> Void)? = nil
     ) {
         self.result = result
+        let vm = RecordingPreviewViewModel(result: result)
+        self.viewModel = vm
         self.onFileDeleted = onFileDeleted
         self.onShowToast = onShowToast
+        self.onExportCreated = onExportCreated
 
         if result.format == .mp4 {
             let avPlayer = AVPlayer(url: result.url)
@@ -668,15 +739,15 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
         }
 
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 720, height: 520),
+            contentRect: CGRect(x: 0, y: 0, width: 760, height: 590),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "录制完成 · \(result.url.lastPathComponent)"
+        window.title = "录制预览与导出 · \(result.url.lastPathComponent)"
         window.titlebarAppearsTransparent = false
         window.isReleasedWhenClosed = false
-        window.minSize = CGSize(width: 560, height: 380)
+        window.minSize = CGSize(width: 620, height: 460)
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
@@ -684,33 +755,85 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
         window.delegate = self
 
         let rootView = RecordingPreviewView(
-            result: result,
+            viewModel: vm,
             player: player,
-            onCopyFile: { [weak self] in self?.copyFileToPasteboard() },
-            onRevealInFinder: { [weak self] in self?.revealInFinder() },
-            onSaveAs: { [weak self] in self?.saveAsCopy() },
+            onScrubFraction: { [weak self] fraction, isDragging in
+                self?.handleTimelineScrub(fraction: fraction, isDragging: isDragging)
+            },
+            onTrimAndSave: { [weak self] in self?.performTrimAndSave() },
+            onCompressUnder10MB: { [weak self] in self?.performCompressUnder10MB() },
+            onConvertToGIF: { [weak self] in self?.performConvertToGIF() },
+            onCopyFile: { [weak self] in self?.copyFileToPasteboard(self?.result.url) },
+            onCopyPath: { [weak self] in self?.copyPathToPasteboard() },
+            onRevealInFinder: { [weak self] in self?.revealInFinder(self?.result.url) },
+            onRevealLastExport: { [weak self] in self?.revealInFinder(self?.viewModel.lastExportedURL) },
             onDelete: { [weak self] in self?.deleteRecording() }
         )
         window.contentView = NSHostingView(rootView: rootView)
         window.center()
 
-        if let player = self.player {
-            endObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime,
-                object: player.currentItem,
-                queue: .main
-            ) { [weak player] _ in
-                Task { @MainActor in
-                    player?.seek(to: .zero)
-                    player?.play()
-                }
-            }
-            player.play()
+        setupPlaybackObservers()
+        if result.format == .gif {
+            loadGIFFramesForScrubbing()
         }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Opens any saved MP4 or GIF recording URL (e.g. from Quick History) in the full trim/export preview window.
+    public static func openRecordingFile(
+        url: URL,
+        onFileDeleted: ((URL) -> Void)? = nil,
+        onShowToast: ((String, ToastStyle) -> Void)? = nil,
+        onExportCreated: ((URL, String) -> Void)? = nil
+    ) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            onShowToast?("录制文件已不存在：\(url.lastPathComponent)", .warning)
+            return
+        }
+        let format: RecordingFormat = url.pathExtension.lowercased() == "gif" ? .gif : .mp4
+        Task { @MainActor in
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            var duration: TimeInterval = 1.0
+            var pixelSize = CGSize(width: 1280, height: 720)
+
+            if format == .mp4 {
+                let asset = AVURLAsset(url: url)
+                if let d = try? await asset.load(.duration) {
+                    let secs = CMTimeGetSeconds(d)
+                    if secs.isFinite && secs > 0 { duration = secs }
+                }
+                if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                   let nat = try? await track.load(.naturalSize) {
+                    pixelSize = CGSize(width: abs(nat.width), height: abs(nat.height))
+                }
+            } else if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let count = CGImageSourceGetCount(source)
+                duration = max(0.3, Double(count) / 12.0)
+                if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                   let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+                   let h = props[kCGImagePropertyPixelHeight] as? CGFloat {
+                    pixelSize = CGSize(width: w, height: h)
+                }
+            }
+
+            let loaded = RecordingResult(
+                url: url,
+                format: format,
+                duration: duration,
+                pixelSize: pixelSize,
+                fileSize: fileSize
+            )
+            let controller = RecordingPreviewWindowController(
+                result: loaded,
+                onFileDeleted: onFileDeleted,
+                onShowToast: onShowToast,
+                onExportCreated: onExportCreated
+            )
+            controller.present()
+        }
     }
 
     public func present() {
@@ -721,7 +844,15 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
     }
 
     public func windowWillClose(_ notification: Notification) {
+        exportTask?.cancel()
+        exportTask = nil
+        gifLoadTask?.cancel()
+        gifLoadTask = nil
         player?.pause()
+        if let token = timeObserverToken, let player {
+            player.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
         if let observer = endObserver {
             NotificationCenter.default.removeObserver(observer)
             endObserver = nil
@@ -729,10 +860,243 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
         Self.activeControllers.remove(self)
     }
 
-    private func copyFileToPasteboard() {
+    // MARK: - Playback & Scrub Observers
+
+    private func setupPlaybackObservers() {
+        guard let player else { return }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let player = self.player else { return }
+                let start = CMTime(seconds: self.viewModel.startSeconds, preferredTimescale: 600)
+                await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+                player.play()
+            }
+        }
+
+        let interval = CMTime(seconds: 0.06, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let currentSec = CMTimeGetSeconds(time)
+                guard currentSec.isFinite else { return }
+                let total = self.viewModel.totalDuration
+                self.viewModel.playbackFraction = max(0, min(1, currentSec / total))
+
+                // Loop smoothly inside active trim window while playing
+                if self.viewModel.isTrimmed,
+                   let p = self.player,
+                   p.rate > 0,
+                   currentSec >= self.viewModel.endSeconds - 0.03 {
+                    let loopStart = CMTime(seconds: self.viewModel.startSeconds, preferredTimescale: 600)
+                    p.seek(to: loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+            }
+        }
+
+        player.play()
+    }
+
+    private func loadGIFFramesForScrubbing() {
+        let url = result.url
+        gifLoadTask = Task.detached(priority: .utility) { [weak self] in
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
+            let count = CGImageSourceGetCount(source)
+            guard count > 0 else { return }
+            // Cap decoded preview cache to 90 evenly spaced frames to stay lean in RAM.
+            let step = max(1, count / 90)
+            var frames: [CGImage] = []
+            frames.reserveCapacity(min(count, 90))
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 960,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ]
+            for idx in stride(from: 0, to: count, by: step) {
+                if Task.isCancelled { return }
+                if let img = CGImageSourceCreateThumbnailAtIndex(source, idx, options as CFDictionary) {
+                    frames.append(img)
+                }
+            }
+            let captured = frames
+            await MainActor.run { [weak self] in
+                self?.viewModel.gifFrames = captured
+            }
+        }
+    }
+
+    private func handleTimelineScrub(fraction: Double, isDragging: Bool) {
+        if let player {
+            let targetSec = max(0, min(viewModel.totalDuration, fraction * viewModel.totalDuration))
+            let targetTime = CMTime(seconds: targetSec, preferredTimescale: 600)
+            if isDragging {
+                player.pause()
+                player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                viewModel.playbackFraction = fraction
+            } else {
+                let startTime = CMTime(seconds: viewModel.startSeconds, preferredTimescale: 600)
+                player.seek(to: startTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                player.play()
+            }
+        } else {
+            viewModel.updateGIFFramePreview(for: isDragging ? fraction : nil)
+        }
+    }
+
+    // MARK: - Trim & Export Presets
+
+    private func makeSiblingExportURL(suffix: String, ext: String) -> URL {
+        let dir = result.url.deletingLastPathComponent()
+        let stem = result.url.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        var candidate = dir.appendingPathComponent("\(stem)_\(suffix).\(ext)")
+        var index = 1
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(stem)_\(suffix)-\(index).\(ext)")
+            index += 1
+        }
+        return candidate
+    }
+
+    private func performTrimAndSave() {
+        guard !viewModel.isExporting else { return }
+
+        if !viewModel.isTrimmed {
+            saveAsCopy()
+            return
+        }
+
+        let sourceURL = result.url
+        let format = result.format
+        let startSec = viewModel.startSeconds
+        let endSec = viewModel.endSeconds
+        let startFrac = viewModel.trimStartFraction
+        let endFrac = viewModel.trimEndFraction
+        let outURL = makeSiblingExportURL(suffix: "trim", ext: format == .mp4 ? "mp4" : "gif")
+
+        viewModel.isExporting = true
+        viewModel.exportBusyLabel = format == .mp4 ? "无损裁剪中..." : "裁剪 GIF 中..."
+
+        exportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.viewModel.isExporting = false
+                self.viewModel.exportBusyLabel = ""
+            }
+            do {
+                let finalURL: URL
+                if format == .mp4 {
+                    finalURL = try await RecordingExporter.trimMP4Lossless(
+                        sourceURL: sourceURL,
+                        startTime: startSec,
+                        endTime: endSec,
+                        outputURL: outURL
+                    )
+                } else {
+                    finalURL = try await RecordingExporter.trimGIF(
+                        sourceURL: sourceURL,
+                        startFraction: startFrac,
+                        endFraction: endFrac,
+                        outputURL: outURL
+                    )
+                }
+                self.finishExportPreset(url: finalURL, label: "已裁剪保存并复制")
+            } catch {
+                self.onShowToast?("裁剪失败：\(error.localizedDescription)", .error)
+            }
+        }
+    }
+
+    private func performCompressUnder10MB() {
+        guard !viewModel.isExporting, result.format == .mp4 else { return }
+
+        let sourceURL = result.url
+        let startTime: Double? = viewModel.isTrimmed ? viewModel.startSeconds : nil
+        let endTime: Double? = viewModel.isTrimmed ? viewModel.endSeconds : nil
+        let outURL = makeSiblingExportURL(suffix: "compact", ext: "mp4")
+
+        viewModel.isExporting = true
+        viewModel.exportBusyLabel = "压缩 <10MB 中..."
+
+        exportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.viewModel.isExporting = false
+                self.viewModel.exportBusyLabel = ""
+            }
+            do {
+                let finalURL = try await RecordingExporter.exportCompressedMP4(
+                    sourceURL: sourceURL,
+                    startTime: startTime,
+                    endTime: endTime,
+                    targetMaxMB: 9.5,
+                    outputURL: outURL
+                )
+                let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let sizeStr = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+                self.finishExportPreset(url: finalURL, label: "已压缩至 \(sizeStr) 并复制")
+            } catch {
+                self.onShowToast?("压缩失败：\(error.localizedDescription)", .error)
+            }
+        }
+    }
+
+    private func performConvertToGIF() {
+        guard !viewModel.isExporting, result.format == .mp4 else { return }
+
+        let sourceURL = result.url
+        let startTime: Double? = viewModel.isTrimmed ? viewModel.startSeconds : nil
+        let endTime: Double? = viewModel.isTrimmed ? viewModel.endSeconds : nil
+        let outURL = makeSiblingExportURL(suffix: "gif", ext: "gif")
+
+        viewModel.isExporting = true
+        viewModel.exportBusyLabel = "转换高清 GIF 中..."
+
+        exportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.viewModel.isExporting = false
+                self.viewModel.exportBusyLabel = ""
+            }
+            do {
+                let finalURL = try await RecordingExporter.convertMP4ToGIF(
+                    sourceURL: sourceURL,
+                    startTime: startTime,
+                    endTime: endTime,
+                    fps: 12,
+                    maxWidth: 800,
+                    outputURL: outURL
+                )
+                let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let sizeStr = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+                self.finishExportPreset(url: finalURL, label: "已转 GIF（\(sizeStr)）并复制")
+            } catch {
+                self.onShowToast?("转 GIF 失败：\(error.localizedDescription)", .error)
+            }
+        }
+    }
+
+    private func finishExportPreset(url: URL, label: String) {
+        viewModel.lastExportedURL = url
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        let ok = pasteboard.writeObjects([result.url as NSURL])
+        _ = pasteboard.writeObjects([url as NSURL])
+        let msg = "\(label)：\(url.lastPathComponent)"
+        onExportCreated?(url, msg)
+        onShowToast?(msg, .success)
+    }
+
+    // MARK: - Basic File Actions
+
+    private func copyFileToPasteboard(_ url: URL?) {
+        guard let url else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let ok = pasteboard.writeObjects([url as NSURL])
         if ok {
             onShowToast?("已复制文件到剪贴板，可直接粘贴到飞书 / 访达", .success)
         } else {
@@ -740,8 +1104,17 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
         }
     }
 
-    private func revealInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([result.url])
+    private func copyPathToPasteboard() {
+        let target = viewModel.lastExportedURL ?? result.url
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(target.path, forType: .string)
+        onShowToast?("已复制路径：\(target.lastPathComponent)", .success)
+    }
+
+    private func revealInFinder(_ url: URL?) {
+        guard let url else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     private func saveAsCopy() {
@@ -776,6 +1149,8 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
                 } else {
                     try fm.copyItem(at: self.result.url, to: destination)
                 }
+                self.viewModel.lastExportedURL = destination
+                self.onExportCreated?(destination, "已另存为 \(destination.lastPathComponent)")
                 self.onShowToast?("已另存为 \(destination.lastPathComponent)", .success)
             } catch {
                 self.onShowToast?("另存为失败：\(error.localizedDescription)", .error)
@@ -796,57 +1171,97 @@ public final class RecordingPreviewWindowController: NSWindowController, NSWindo
     }
 }
 
-// MARK: - SwiftUI Preview Content
+// MARK: - SwiftUI Preview Content + Dual-Handle Trim Bar + Export Presets
 
 private struct RecordingPreviewView: View {
-    let result: RecordingResult
+    @ObservedObject var viewModel: RecordingPreviewViewModel
     let player: AVPlayer?
+    let onScrubFraction: (Double, Bool) -> Void
+    let onTrimAndSave: () -> Void
+    let onCompressUnder10MB: () -> Void
+    let onConvertToGIF: () -> Void
     let onCopyFile: () -> Void
+    let onCopyPath: () -> Void
     let onRevealInFinder: () -> Void
-    let onSaveAs: () -> Void
+    let onRevealLastExport: () -> Void
     let onDelete: () -> Void
 
     private static let accentBlue = Color(red: 0.20, green: 0.44, blue: 1.0)
+    private static let dangerRed = Color(red: 0.96, green: 0.29, blue: 0.27)
 
     private var formattedDuration: String {
-        let total = max(0, result.duration)
+        Self.formatTime(viewModel.result.duration)
+    }
+
+    private var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: viewModel.result.fileSize, countStyle: .file)
+    }
+
+    private var formattedResolution: String {
+        "\(Int(viewModel.result.pixelSize.width)) × \(Int(viewModel.result.pixelSize.height))"
+    }
+
+    static func formatTime(_ seconds: Double) -> String {
+        let total = max(0, seconds)
         let mins = Int(total) / 60
         let secs = total - Double(mins * 60)
         return String(format: "%02d:%04.1f", mins, secs)
     }
 
-    private var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: result.fileSize, countStyle: .file)
-    }
-
-    private var formattedResolution: String {
-        "\(Int(result.pixelSize.width)) × \(Int(result.pixelSize.height))"
-    }
-
     var body: some View {
         VStack(spacing: 0) {
+            // Media Preview Area
             ZStack {
                 Color.black
-                if result.format == .mp4, let player {
+                if viewModel.result.format == .mp4, let player {
                     AVPlayerRepresentableView(player: player)
-                } else {
-                    AnimatedGifRepresentableView(url: result.url)
+                } else if let scrubbed = viewModel.scrubbedGIFFrame {
+                    Image(nsImage: scrubbed)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
                         .padding(8)
+                } else {
+                    AnimatedGifRepresentableView(url: viewModel.result.url)
+                        .padding(8)
+                }
+
+                if viewModel.isExporting {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text(viewModel.exportBusyLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        RecordingVisualEffectBackground()
+                            .clipShape(Capsule(style: .continuous))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                    )
+                    .environment(\.colorScheme, .dark)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
-            VStack(spacing: 12) {
-                HStack(spacing: 14) {
-                    Text(result.format == .mp4 ? "MP4 视频" : "GIF 动图")
-                        .font(.system(size: 11, weight: .bold))
+            // Trim Timeline + Dark-Aqua 1-Click Presets + Actions Footer
+            VStack(spacing: 11) {
+                // Row 1: Metadata
+                HStack(spacing: 12) {
+                    Text(viewModel.result.format == .mp4 ? "MP4 视频" : "GIF 动图")
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
                         .background(
-                            result.format == .mp4
+                            viewModel.result.format == .mp4
                                 ? Self.accentBlue
                                 : Color(red: 0.56, green: 0.34, blue: 0.92),
                             in: Capsule()
@@ -858,43 +1273,307 @@ private struct RecordingPreviewView: View {
 
                     Spacer()
 
-                    Text(result.url.lastPathComponent)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if let exportedURL = viewModel.lastExportedURL {
+                        Button(action: onRevealLastExport) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                Text("查看导出：\(exportedURL.lastPathComponent)")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(viewModel.result.url.lastPathComponent)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
 
-                HStack(spacing: 10) {
+                // Row 2: Dual-Handle Timeline Trim Bar
+                RecordingTrimTimelineBar(
+                    viewModel: viewModel,
+                    onScrub: onScrubFraction
+                )
+
+                // Row 3: Compact Dark-Aqua 1-Click Export Presets Bar
+                HStack(spacing: 8) {
+                    PresetExportPillButton(
+                        icon: "scissors",
+                        title: viewModel.isTrimmed ? "裁剪并保存" : "裁剪 / 另存",
+                        accent: Self.accentBlue,
+                        isPrimary: viewModel.isTrimmed,
+                        isDisabled: viewModel.isExporting,
+                        action: onTrimAndSave
+                    )
+
+                    if viewModel.result.format == .mp4 {
+                        PresetExportPillButton(
+                            icon: "arrow.down.right.and.arrow.up.left",
+                            title: "压缩 <10MB",
+                            accent: Color(red: 0.20, green: 0.78, blue: 0.35),
+                            isPrimary: false,
+                            isDisabled: viewModel.isExporting,
+                            action: onCompressUnder10MB
+                        )
+
+                        PresetExportPillButton(
+                            icon: "sparkles.rectangle.stack",
+                            title: "转高清 GIF",
+                            accent: Color(red: 0.64, green: 0.42, blue: 0.96),
+                            isPrimary: false,
+                            isDisabled: viewModel.isExporting,
+                            action: onConvertToGIF
+                        )
+                    }
+
+                    Spacer()
+
+                    if viewModel.isTrimmed {
+                        Button("重置区间") {
+                            viewModel.resetTrim()
+                            onScrubFraction(0.0, false)
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RecordingVisualEffectBackground()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                )
+                .environment(\.colorScheme, .dark)
+
+                // Row 4: Standard Quick Actions
+                HStack(spacing: 8) {
                     Button(action: onCopyFile) {
-                        Label("复制文件", systemImage: "doc.on.doc.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                        Label("一键复制文件", systemImage: "doc.on.doc.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Self.accentBlue)
-                    .controlSize(.large)
+                    .controlSize(.regular)
+
+                    Button(action: onCopyPath) {
+                        Label("复制路径", systemImage: "link")
+                    }
+                    .controlSize(.regular)
 
                     Button(action: onRevealInFinder) {
                         Label("访达显示", systemImage: "folder")
                     }
-                    .controlSize(.large)
-
-                    Button(action: onSaveAs) {
-                        Label("另存为...", systemImage: "square.and.arrow.down")
-                    }
-                    .controlSize(.large)
+                    .controlSize(.regular)
 
                     Spacer()
 
                     Button(role: .destructive, action: onDelete) {
                         Label("删除", systemImage: "trash")
                     }
-                    .controlSize(.large)
+                    .controlSize(.regular)
+                    .disabled(viewModel.isExporting)
                 }
             }
-            .padding(16)
+            .padding(14)
             .background(Color(nsColor: .windowBackgroundColor))
         }
+    }
+}
+
+private struct RecordingTrimTimelineBar: View {
+    @ObservedObject var viewModel: RecordingPreviewViewModel
+    let onScrub: (Double, Bool) -> Void
+
+    private static let accentBlue = Color(red: 0.20, green: 0.44, blue: 1.0)
+    private let handleWidth: CGFloat = 12
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Label("时间轴裁剪", systemImage: "timeline.selection")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(
+                    "\(RecordingPreviewView.formatTime(viewModel.startSeconds)) — \(RecordingPreviewView.formatTime(viewModel.endSeconds))  (\(String(format: "%.1fs", viewModel.trimmedDuration)))"
+                )
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(viewModel.isTrimmed ? Self.accentBlue : .secondary)
+            }
+
+            GeometryReader { geo in
+                let totalW = max(1, geo.size.width)
+                let usableW = max(1, totalW - handleWidth * 2)
+                let startX = handleWidth + CGFloat(viewModel.trimStartFraction) * usableW
+                let endX = handleWidth + CGFloat(viewModel.trimEndFraction) * usableW
+                let playX = handleWidth + CGFloat(viewModel.playbackFraction) * usableW
+
+                ZStack(alignment: .leading) {
+                    // Base timeline track with subtle ruler ticks
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            HStack(spacing: 0) {
+                                ForEach(0..<28, id: \.self) { idx in
+                                    Spacer(minLength: 0)
+                                    Rectangle()
+                                        .fill(Color.secondary.opacity(idx % 4 == 0 ? 0.30 : 0.14))
+                                        .frame(width: 1, height: idx % 4 == 0 ? 14 : 8)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 0.5)
+                        )
+
+                    // Dimmed excluded regions outside [start, end]
+                    if startX > 0 {
+                        Rectangle()
+                            .fill(Color.black.opacity(0.32))
+                            .frame(width: max(0, startX), height: geo.size.height)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    if endX < totalW {
+                        Rectangle()
+                            .fill(Color.black.opacity(0.32))
+                            .frame(width: max(0, totalW - endX), height: geo.size.height)
+                            .offset(x: endX)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
+                    // Active kept region highlight + top/bottom rails
+                    Rectangle()
+                        .fill(Self.accentBlue.opacity(0.16))
+                        .frame(width: max(2, endX - startX), height: geo.size.height)
+                        .overlay(
+                            VStack {
+                                Rectangle().fill(Self.accentBlue).frame(height: 2)
+                                Spacer()
+                                Rectangle().fill(Self.accentBlue).frame(height: 2)
+                            }
+                        )
+                        .offset(x: startX)
+
+                    // Playback indicator hairline
+                    Rectangle()
+                        .fill(Color.white.opacity(0.88))
+                        .frame(width: 1.5, height: geo.size.height - 4)
+                        .shadow(color: .black.opacity(0.5), radius: 2)
+                        .offset(x: max(handleWidth, min(totalW - handleWidth, playX)))
+
+                    // Left Trim Handle
+                    TrimHandleGrip(isLeading: true)
+                        .frame(width: handleWidth, height: geo.size.height)
+                        .offset(x: startX - handleWidth)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let rawFrac = Double((value.location.x - handleWidth) / usableW)
+                                    let maxAllowed = viewModel.trimEndFraction - viewModel.minimumSpanFraction
+                                    let clamped = max(0.0, min(maxAllowed, rawFrac))
+                                    viewModel.trimStartFraction = clamped
+                                    onScrub(clamped, true)
+                                }
+                                .onEnded { _ in
+                                    onScrub(viewModel.trimStartFraction, false)
+                                }
+                        )
+
+                    // Right Trim Handle
+                    TrimHandleGrip(isLeading: false)
+                        .frame(width: handleWidth, height: geo.size.height)
+                        .offset(x: endX)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let rawFrac = Double((value.location.x - handleWidth) / usableW)
+                                    let minAllowed = viewModel.trimStartFraction + viewModel.minimumSpanFraction
+                                    let clamped = max(minAllowed, min(1.0, rawFrac))
+                                    viewModel.trimEndFraction = clamped
+                                    onScrub(clamped, true)
+                                }
+                                .onEnded { _ in
+                                    onScrub(viewModel.trimEndFraction, false)
+                                }
+                        )
+                }
+            }
+            .frame(height: 30)
+        }
+    }
+}
+
+private struct TrimHandleGrip: View {
+    let isLeading: Bool
+    private static let accentBlue = Color(red: 0.20, green: 0.44, blue: 1.0)
+
+    var body: some View {
+        ZStack {
+            UnevenRoundedRectangle(
+                topLeadingRadius: isLeading ? 5 : 1,
+                bottomLeadingRadius: isLeading ? 5 : 1,
+                bottomTrailingRadius: isLeading ? 1 : 5,
+                topTrailingRadius: isLeading ? 1 : 5
+            )
+            .fill(Self.accentBlue)
+
+            RoundedRectangle(cornerRadius: 1)
+                .fill(Color.white.opacity(0.92))
+                .frame(width: 2, height: 12)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+private struct PresetExportPillButton: View {
+    let icon: String
+    let title: String
+    let accent: Color
+    let isPrimary: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isPrimary ? .white : accent)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isDisabled ? 0.45 : 0.94))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isPrimary ? accent : Color.white.opacity(0.10))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isPrimary ? accent.opacity(0.9) : Color.white.opacity(0.14),
+                        lineWidth: 0.5
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
     }
 }
 
@@ -908,7 +1587,7 @@ private struct MetadataChip: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text(text)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
         }
     }
 }

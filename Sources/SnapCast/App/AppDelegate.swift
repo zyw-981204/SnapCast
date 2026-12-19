@@ -14,6 +14,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let hotKeyManager = HotKeyManager()
     private var screenshotCoordinator: ScreenshotSessionCoordinator?
     private var recordingCoordinator: RecordingSessionCoordinator?
+    private var quickHistoryController: QuickHistoryPanelController?
     private var preferencesController: PreferencesWindowController?
 
     public override init() {
@@ -51,6 +52,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             },
             onFileDeleted: { [weak self] deletedURL in
                 self?.recentExports.removeAll { $0 == deletedURL }
+                self?.quickHistoryController?.refresh()
             },
             onShowToast: { message, style in
                 ToastHUD.shared.show(message, style: style)
@@ -65,6 +67,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsProvider: { [weak self] in
                 self?.settings ?? .load()
             },
+            historyStore: .shared,
             onSwitchToRecord: { [weak self] globalRect, screen in
                 self?.recordingCoordinator?.startRecordingSelection(
                     initialRect: globalRect,
@@ -76,6 +79,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         )
         self.screenshotCoordinator = screenshotter
+
+        let history = QuickHistoryPanelController(
+            store: .shared,
+            onPinImage: { [weak self] image in
+                self?.screenshotCoordinator?.showPinnedImage(image, initialRect: nil)
+            },
+            onOCRImage: { [weak self] image in
+                self?.screenshotCoordinator?.showOCRPanel(for: image)
+            },
+            onReannotateImage: { [weak self] image in
+                self?.screenshotCoordinator?.startReannotateSession(image: image)
+            },
+            onOpenRecording: { [weak self] url in
+                RecordingPreviewWindowController.openRecordingFile(
+                    url: url,
+                    onFileDeleted: { [weak self] deletedURL in
+                        self?.recentExports.removeAll { $0 == deletedURL }
+                        self?.quickHistoryController?.refresh()
+                    },
+                    onShowToast: { message, style in
+                        ToastHUD.shared.show(message, style: style)
+                    },
+                    onExportCreated: { [weak self] exportedURL, _ in
+                        self?.handleExportCompleted(url: exportedURL, message: "")
+                    }
+                )
+            },
+            onFeedback: { message in
+                if !message.isEmpty {
+                    ToastHUD.shared.show(message, style: .success)
+                }
+            }
+        )
+        self.quickHistoryController = history
     }
 
     private func setupStatusBarItem() {
@@ -174,6 +211,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             accessibilityDescription: nil
         )
         menu.addItem(recordItem)
+
+        let historyItem = NSMenuItem(
+            title: "历史记录",
+            action: #selector(menuActionToggleHistory),
+            keyEquivalent: ""
+        )
+        historyItem.target = self
+        historyItem.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: nil)
+        menu.addItem(historyItem)
+
+        let pinClipboardItem = NSMenuItem(
+            title: "贴剪贴板内容",
+            action: #selector(menuActionPinClipboard),
+            keyEquivalent: ""
+        )
+        pinClipboardItem.target = self
+        pinClipboardItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
+        menu.addItem(pinClipboardItem)
 
         menu.addItem(.separator())
 
@@ -283,6 +338,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if !message.isEmpty {
             ToastHUD.shared.show(message, style: .success)
         }
+        if quickHistoryController?.isVisible == true {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                self?.quickHistoryController?.refresh()
+            }
+        }
     }
 
     private func loadInitialRecentExports() {
@@ -314,6 +375,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func menuActionRecord() {
         triggerRecording()
+    }
+
+    @objc private func menuActionToggleHistory() {
+        quickHistoryController?.toggle()
+    }
+
+    @objc private func menuActionPinClipboard() {
+        let pinned = PinWindowController.pinFromClipboard(
+            settingsProvider: { [weak self] in
+                self?.settings ?? .load()
+            },
+            onOCR: { [weak self] image in
+                self?.screenshotCoordinator?.showOCRPanel(for: image)
+            },
+            onReannotate: { [weak self] image in
+                self?.screenshotCoordinator?.startReannotateSession(image: image)
+            },
+            onFeedback: { message in
+                if !message.isEmpty {
+                    ToastHUD.shared.show(message, style: .info)
+                }
+            }
+        )
+        if !pinned {
+            // Feedback already presented via onFeedback closure above.
+            return
+        }
     }
 
     @objc private func menuActionRevealRecentFile(_ sender: NSMenuItem) {

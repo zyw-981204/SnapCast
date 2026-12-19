@@ -214,6 +214,14 @@ public struct AnnotationDocument: Sendable, Equatable {
         items.append(item)
     }
 
+    /// Appends multiple annotations under a single undo snapshot so one `⌘Z` reverts the entire batch
+    /// (used by one-click Smart Privacy Redact).
+    public mutating func addBatch(_ newItems: [AnnotationItem]) {
+        guard !newItems.isEmpty else { return }
+        recordUndoSnapshot()
+        items.append(contentsOf: newItems)
+    }
+
     public mutating func update(_ item: AnnotationItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else {
             return

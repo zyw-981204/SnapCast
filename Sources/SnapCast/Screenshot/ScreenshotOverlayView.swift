@@ -2,6 +2,27 @@ import AppKit
 import CoreGraphics
 import SnapCastCore
 
+/// Immutable render descriptor allowing `ScreenshotSessionCoordinator` to dismiss overlays in `<5ms`
+/// and render final Retina PNGs cleanly in both screen-capture and single-image re-annotate modes.
+public struct ScreenshotExportSnapshot: Sendable {
+    public let baseImage: CGImage
+    public let cropRectLocal: CGRect
+    public let screenSize: CGSize
+    public let backingScale: CGFloat
+    public let selectionRectInView: CGRect
+    public let annotations: [AnnotationItem]
+
+    public func render() -> CGImage? {
+        AnnotationRenderer.render(
+            baseImage: baseImage,
+            cropRectLocal: cropRectLocal,
+            screenSize: screenSize,
+            backingScale: backingScale,
+            annotations: annotations
+        )
+    }
+}
+
 /// Actions triggered by `ScreenshotOverlayView` and handled by `ScreenshotSessionCoordinator`.
 @MainActor
 public protocol ScreenshotOverlayViewDelegate: AnyObject {
@@ -11,15 +32,244 @@ public protocol ScreenshotOverlayViewDelegate: AnyObject {
     func overlayView(_ view: ScreenshotOverlayView, didCopyColorHex hex: String)
     func overlayView(_ view: ScreenshotOverlayView, didRequestCopy selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestSave selectionRect: CGRect, annotations: [AnnotationItem])
+    func overlayView(_ view: ScreenshotOverlayView, didRequestSaveAndCopyPath selectionRect: CGRect, annotations: [AnnotationItem])
+    func overlayView(_ view: ScreenshotOverlayView, didRequestCopyBase64 selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestPin selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestOCR selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestSwitchToRecord selectionRect: CGRect)
+    func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedCopy image: CGImage, annotations: [AnnotationItem])
+    func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedSave image: CGImage, annotations: [AnnotationItem])
+    func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedPin image: CGImage, selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayViewDidRequestCancel(_ view: ScreenshotOverlayView)
+}
+
+/// Compact `36pt` frosted floating review pill shown after `D` Smart Privacy Redact finds sensitive hits:
+/// `[shield · 已发现 N 处 | 一键打码 (↩) | 取消 (Esc)]`.
+@MainActor
+private final class PrivacyReviewBarView: NSView {
+    var onConfirm: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    private let capsule = GlassCapsuleView(cornerRadius: 10)
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let confirmButton: PrivacyPillButton
+    private let cancelButton: PrivacyPillButton
+    private let dividerView = NSView()
+    private let shieldView = NSImageView()
+
+    private let barHeight: CGFloat = 36
+
+    override init(frame frameRect: NSRect) {
+        self.confirmButton = PrivacyPillButton(
+            title: "一键打码 (↩)",
+            isPrimary: true,
+            width: 102
+        )
+        self.cancelButton = PrivacyPillButton(
+            title: "取消",
+            isPrimary: false,
+            width: 48
+        )
+        super.init(frame: frameRect)
+        wantsLayer = true
+        autoresizingMask = [.width, .height]
+
+        shieldView.image = SnapCastPalette.tintedSymbol(
+            "shield.lefthalf.filled",
+            pointSize: 13,
+            weight: .semibold,
+            color: SnapCastPalette.dangerRed
+        )
+        shieldView.frame = CGRect(x: 11, y: (barHeight - 16) / 2, width: 16, height: 16)
+        capsule.addContentSubview(shieldView)
+
+        summaryLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        summaryLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        capsule.addContentSubview(summaryLabel)
+
+        dividerView.wantsLayer = true
+        dividerView.layer?.backgroundColor = SnapCastPalette.dividerColor.cgColor
+        capsule.addContentSubview(dividerView)
+
+        confirmButton.onClick = { [weak self] in self?.onConfirm?() }
+        cancelButton.onClick = { [weak self] in self?.onCancel?() }
+        capsule.addContentSubview(confirmButton)
+        capsule.addContentSubview(cancelButton)
+
+        addSubview(capsule)
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, capsule.frame.contains(point) else { return nil }
+        let local = capsule.convert(point, from: self)
+        return capsule.hitTest(local) ?? capsule
+    }
+
+    func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
+        guard !isHidden else { return false }
+        let local = convert(pointInOverlay, from: superview)
+        return capsule.frame.contains(local)
+    }
+
+    func update(totalCount: Int, selectedCount: Int, around selectionRect: CGRect, in containerBounds: CGRect) {
+        frame = containerBounds
+
+        let summaryText = selectedCount == totalCount
+            ? "已发现 \(totalCount) 处敏感信息"
+            : "已选 \(selectedCount)/\(totalCount) 处"
+        summaryLabel.stringValue = summaryText
+        summaryLabel.sizeToFit()
+        let labelW = ceil(summaryLabel.frame.width)
+
+        confirmButton.title = selectedCount > 0 ? "一键打码 (\(selectedCount))" : "一键打码"
+        confirmButton.isEnabled = selectedCount > 0
+
+        let padLeft: CGFloat = 33
+        let dividerX = padLeft + labelW + 10
+        let confirmX = dividerX + 9
+        let confirmW: CGFloat = 104
+        let cancelX = confirmX + confirmW + 6
+        let cancelW: CGFloat = 48
+        let totalWidth = cancelX + cancelW + 8
+
+        summaryLabel.frame = CGRect(
+            x: padLeft,
+            y: ((barHeight - summaryLabel.frame.height) / 2).rounded(),
+            width: labelW,
+            height: ceil(summaryLabel.frame.height)
+        )
+        dividerView.frame = CGRect(x: dividerX, y: (barHeight - 16) / 2, width: 1, height: 16)
+        confirmButton.frame = CGRect(x: confirmX, y: (barHeight - 26) / 2, width: confirmW, height: 26)
+        cancelButton.frame = CGRect(x: cancelX, y: (barHeight - 26) / 2, width: cancelW, height: 26)
+
+        let gap: CGFloat = 8
+        let margin: CGFloat = 10
+        var barX = selectionRect.midX - totalWidth / 2
+        barX = min(max(barX, containerBounds.minX + margin), containerBounds.maxX - totalWidth - margin)
+
+        let barY: CGFloat
+        if selectionRect.minY - gap - barHeight >= containerBounds.minY + margin {
+            barY = selectionRect.minY - gap - barHeight
+        } else if selectionRect.maxY + gap + barHeight <= containerBounds.maxY - margin {
+            barY = selectionRect.maxY + gap
+        } else {
+            barY = max(containerBounds.minY + 14, selectionRect.minY + 14)
+        }
+
+        capsule.frame = CGRect(x: barX.rounded(), y: barY.rounded(), width: totalWidth.rounded(), height: barHeight)
+        isHidden = false
+    }
+}
+
+@MainActor
+private final class PrivacyPillButton: NSView {
+    var title: String {
+        didSet {
+            if oldValue != title { needsDisplay = true }
+        }
+    }
+    var isEnabled: Bool = true {
+        didSet {
+            if oldValue != isEnabled { needsDisplay = true }
+        }
+    }
+    var onClick: (() -> Void)?
+
+    private let isPrimary: Bool
+    private var isHovered: Bool = false {
+        didSet {
+            if oldValue != isHovered { needsDisplay = true }
+        }
+    }
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(title: String, isPrimary: Bool, width: CGFloat) {
+        self.title = title
+        self.isPrimary = isPrimary
+        super.init(frame: CGRect(x: 0, y: 0, width: width, height: 26))
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        onClick?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let path = CGPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+
+        if isPrimary {
+            let fill: NSColor
+            if !isEnabled {
+                fill = SnapCastPalette.dangerRed.withAlphaComponent(0.32)
+            } else if isHovered {
+                fill = NSColor(srgbRed: 1.0, green: 0.36, blue: 0.34, alpha: 1.0)
+            } else {
+                fill = SnapCastPalette.dangerRed
+            }
+            ctx.setFillColor(fill.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        } else {
+            let fill = isHovered ? SnapCastPalette.hoverPillFill : NSColor.white.withAlphaComponent(0.07)
+            ctx.setFillColor(fill.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: isPrimary ? .semibold : .medium),
+            .foregroundColor: isEnabled ? NSColor.white.withAlphaComponent(isPrimary ? 1.0 : 0.86) : NSColor.white.withAlphaComponent(0.45)
+        ]
+        let attr = NSAttributedString(string: title, attributes: attrs)
+        let size = attr.size()
+        attr.draw(at: NSPoint(
+            x: ((bounds.width - size.width) / 2).rounded(),
+            y: ((bounds.height - size.height) / 2).rounded()
+        ))
+    }
 }
 
 /// Interactive full-screen canvas for Feishu-grade minimalist screenshot capture,
 /// 3-tier smart boundary snapping, hierarchy cycling (`Tab` / Scroll), magnetic alignment guides,
-/// auto-trim, compact precision magnifier, vector annotations, and 3-stage `Esc` ergonomics.
+/// auto-trim (`T`), smart privacy redact (`D`), instant beautify (`B`), dev path export (`⇧Enter`),
+/// compact precision magnifier, vector annotations, single-image Pin re-annotation, and 3-stage `Esc`.
 @MainActor
 public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private enum InteractionMode {
@@ -58,10 +308,15 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
     }
 
-    public let capture: FrozenDisplayCapture
+    public let capture: FrozenDisplayCapture?
+    public let displayID: CGDirectDisplayID
+    public let targetScreen: NSScreen
+    public let backingScaleFactor: CGFloat
+    public let isReannotateMode: Bool
     public weak var delegate: ScreenshotOverlayViewDelegate?
 
-    private let boundaryEngine: BoundarySessionEngine
+    private let reannotateSourceImage: CGImage?
+    private let boundaryEngine: BoundarySessionEngine?
     private let showMagnifierOnHover: Bool
 
     private var mode: InteractionMode = .hovering
@@ -78,7 +333,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var activeSnapGuides: [SnapGuide] = []
     private var lastDimensionBadgeRect: CGRect = .zero
 
-    // Transient secondary pill text (e.g., "窗口 · 2/4", "已裁边") shown briefly on cycle/trim
+    // Transient secondary pill text (e.g., "窗口 · 2/4", "已裁边", "正在识别敏感信息...")
     private var transientStatusBadge: String?
     private var transientStatusClearTask: Task<Void, Never>?
 
@@ -101,6 +356,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var cachedDraftFilterImage: CGImage?
     private var lastLiveFilterRenderTime: CFAbsoluteTime = 0
 
+    // Wave 2: Smart Privacy Redact (`D`) interactive review state
+    private var isScanningPrivacy: Bool = false
+    private var privacyScanTask: Task<Void, Never>?
+    private var pendingPrivacyHits: [PrivacyHit] = []
+    private var hoveredPrivacyHitID: UUID?
+
     // Double-click safeguard for single-click stepNumber tool
     private var lastStepClickTime: CFAbsoluteTime = 0
     private var lastStepClickPoint: CGPoint = .zero
@@ -112,8 +373,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var cachedSelectionItems: [AnnotationItem] = []
 
     // Subviews
-    private let magnifierView: MagnifierView
+    private let magnifierView: MagnifierView?
     private let toolbarView: ScreenshotToolbarView
+    private let privacyReviewBar: PrivacyReviewBarView
+    private let beautifyPopover: BeautifyPopoverView
     private var activeTextField: NSTextField?
     private var activeTextOriginInSelection: CGPoint?
     private var trackingAreaRef: NSTrackingArea?
@@ -122,14 +385,21 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private let hoveredHandleSize: CGFloat = 8.5
     private let handleHitRadius: CGFloat = 10.0
 
+    /// Standard multi-display frozen screenshot capture initializer.
     public init(
         capture: FrozenDisplayCapture,
         boundaryEngine: BoundarySessionEngine,
         showMagnifierOnHover: Bool = false
     ) {
         self.capture = capture
+        self.displayID = capture.displayID
+        self.targetScreen = capture.screen
+        self.backingScaleFactor = capture.backingScaleFactor
+        self.isReannotateMode = false
+        self.reannotateSourceImage = nil
         self.boundaryEngine = boundaryEngine
         self.showMagnifierOnHover = showMagnifierOnHover
+
         let viewBounds = CGRect(origin: .zero, size: capture.screen.frame.size)
         self.magnifierView = MagnifierView(
             sourceImage: capture.image,
@@ -137,14 +407,87 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             backingScale: capture.backingScaleFactor
         )
         self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
+        self.privacyReviewBar = PrivacyReviewBarView(frame: viewBounds)
+        self.beautifyPopover = BeautifyPopoverView(frame: viewBounds)
         super.init(frame: viewBounds)
 
+        commonSetup()
+    }
+
+    /// Single-image Pin Re-Annotate initializer: presents a centered floating image over a soft dim
+    /// scrim with the full Feishu toolbar immediately locked and ready for annotations, `D`, `B`, `P`, `O`, `Enter`.
+    public init(
+        reannotateImage: CGImage,
+        screen: NSScreen,
+        displayID: CGDirectDisplayID,
+        initialLockedRect: CGRect
+    ) {
+        self.capture = nil
+        self.displayID = displayID
+        self.targetScreen = screen
+        self.backingScaleFactor = max(screen.backingScaleFactor, 1.0)
+        self.isReannotateMode = true
+        self.reannotateSourceImage = reannotateImage
+        self.boundaryEngine = nil
+        self.showMagnifierOnHover = false
+
+        let viewBounds = CGRect(origin: .zero, size: screen.frame.size)
+        self.magnifierView = nil
+        self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
+        self.privacyReviewBar = PrivacyReviewBarView(frame: viewBounds)
+        self.beautifyPopover = BeautifyPopoverView(frame: viewBounds)
+        super.init(frame: viewBounds)
+
+        commonSetup()
+
+        // Immediately enter locked editing state centered on the pinned image.
+        let clamped = CoordinateMapper.clampRect(initialLockedRect, to: viewBounds)
+        self.selectionRect = clamped
+        self.mode = .selected
+        syncToolbarState()
+        showAndPositionToolbar(animated: true)
+    }
+
+    private func commonSetup() {
         wantsLayer = true
-        addSubview(magnifierView)
+        if let magnifierView {
+            addSubview(magnifierView)
+        }
         addSubview(toolbarView)
+        addSubview(privacyReviewBar)
+        addSubview(beautifyPopover)
 
         toolbarView.onAction = { [weak self] action in
             self?.handleToolbarAction(action)
+        }
+        privacyReviewBar.onConfirm = { [weak self] in
+            self?.confirmPendingPrivacyRedaction()
+        }
+        privacyReviewBar.onCancel = { [weak self] in
+            self?.cancelPendingPrivacyReview()
+        }
+        beautifyPopover.onCopy = { [weak self] beautified in
+            guard let self else { return }
+            self.beautifyPopover.dismiss()
+            self.delegate?.overlayView(self, didRequestBeautifiedCopy: beautified, annotations: self.document.items)
+        }
+        beautifyPopover.onSave = { [weak self] beautified in
+            guard let self else { return }
+            self.beautifyPopover.dismiss()
+            self.delegate?.overlayView(self, didRequestBeautifiedSave: beautified, annotations: self.document.items)
+        }
+        beautifyPopover.onPin = { [weak self] beautified in
+            guard let self else { return }
+            self.beautifyPopover.dismiss()
+            self.delegate?.overlayView(
+                self,
+                didRequestBeautifiedPin: beautified,
+                selectionRect: self.selectionRect,
+                annotations: self.document.items
+            )
+        }
+        beautifyPopover.onClose = { [weak self] in
+            self?.window?.makeFirstResponder(self)
         }
     }
 
@@ -156,6 +499,47 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { false }
 
+    /// Builds an immutable export snapshot covering either normal screen capture or re-annotate mode.
+    public func makeExportSnapshot(
+        selectionRect: CGRect,
+        annotations: [AnnotationItem]
+    ) -> ScreenshotExportSnapshot? {
+        if let reannotate = reannotateSourceImage {
+            let logicalSize = CGSize(
+                width: max(selectionRect.width, 1),
+                height: max(selectionRect.height, 1)
+            )
+            let effectiveScale = CGFloat(reannotate.width) / logicalSize.width
+            return ScreenshotExportSnapshot(
+                baseImage: reannotate,
+                cropRectLocal: CGRect(origin: .zero, size: logicalSize),
+                screenSize: logicalSize,
+                backingScale: effectiveScale,
+                selectionRectInView: selectionRect,
+                annotations: annotations
+            )
+        }
+        guard let capture else { return nil }
+        return ScreenshotExportSnapshot(
+            baseImage: capture.image,
+            cropRectLocal: selectionRect,
+            screenSize: capture.screen.frame.size,
+            backingScale: capture.backingScaleFactor,
+            selectionRectInView: selectionRect,
+            annotations: annotations
+        )
+    }
+
+    /// Cancels all async scan/badge tasks and closes transient popovers prior to panel teardown.
+    public func cancelPendingTasks() {
+        privacyScanTask?.cancel()
+        privacyScanTask = nil
+        isScanningPrivacy = false
+        transientStatusClearTask?.cancel()
+        transientStatusClearTask = nil
+        beautifyPopover.dismiss()
+    }
+
     // MARK: - Multi-display coordination
 
     /// Clears hover highlight & magnifier when cursor moves onto another display.
@@ -164,7 +548,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             hoveredHierarchy = nil
             hoveredRectLocal = nil
             isFullScreenHoverOverride = false
-            magnifierView.isHidden = true
+            magnifierView?.isHidden = true
             needsDisplay = true
         }
     }
@@ -176,33 +560,53 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             hoveredHierarchy = nil
             hoveredRectLocal = nil
             activeSnapGuides = []
-            magnifierView.isHidden = true
+            magnifierView?.isHidden = true
             toolbarView.isHidden = true
+            privacyReviewBar.isHidden = true
+            beautifyPopover.dismiss()
             needsDisplay = true
         }
     }
 
     /// Initializes hover highlight immediately if the pointer is already over this display on launch.
     public func syncInitialPointerLocation(_ globalMousePoint: CGPoint) {
-        guard capture.screen.frame.contains(globalMousePoint) else { return }
+        guard !isReannotateMode, targetScreen.frame.contains(globalMousePoint) else { return }
         let localPoint = CGPoint(
-            x: globalMousePoint.x - capture.screen.frame.origin.x,
-            y: globalMousePoint.y - capture.screen.frame.origin.y
+            x: globalMousePoint.x - targetScreen.frame.origin.x,
+            y: globalMousePoint.y - targetScreen.frame.origin.y
         )
         currentMouseLocal = localPoint
         updateHover(at: localPoint)
     }
 
-    // MARK: - 3-Stage Escape Entry Point
+    // MARK: - Multi-Stage Escape Entry Point
 
-    /// Shared 3-stage `Esc` state machine called by both `keyDown` and `ScreenshotOverlayPanel.cancelOperation`:
-    /// 1) Cancel active inline text / dismiss open quick-actions popover
+    /// Shared progressive `Esc` state machine called by both `keyDown` and `ScreenshotOverlayPanel.cancelOperation`:
+    /// 1) Cancel inline text / cancel privacy scan / cancel privacy hit review / dismiss beautify or magic popover
     /// 2) Active drawing tool -> deselect back to `.select` (hides detached style popover)
-    /// 3) Confirmed selection -> clear back to idle hover (enabling instant re-capture)
+    /// 3) Confirmed selection -> clear back to idle hover (or exit cleanly in single-image re-annotate mode)
     /// 4) Idle hover -> cancel session cleanly
     public func handleEscapeKey() {
         if activeTextField != nil {
             cancelActiveTextField()
+            return
+        }
+        if isScanningPrivacy {
+            privacyScanTask?.cancel()
+            privacyScanTask = nil
+            isScanningPrivacy = false
+            transientStatusBadge = nil
+            needsDisplay = true
+            return
+        }
+        if !pendingPrivacyHits.isEmpty {
+            cancelPendingPrivacyReview()
+            return
+        }
+        if !beautifyPopover.isHidden {
+            beautifyPopover.dismiss()
+            window?.makeFirstResponder(self)
+            needsDisplay = true
             return
         }
         if toolbarView.dismissTransientPopovers() {
@@ -219,7 +623,11 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             return
         }
         if isSelectionActive() {
-            resetToHoverMode()
+            if isReannotateMode {
+                delegate?.overlayViewDidRequestCancel(self)
+            } else {
+                resetToHoverMode()
+            }
             return
         }
         delegate?.overlayViewDidRequestCancel(self)
@@ -255,17 +663,14 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         isShiftHeld = newShift
         isCommandHeld = newCommand
 
-        // Pressing Shift while magnifier is visible in hover mode toggles HEX ↔ RGB cleanly.
-        if shiftJustPressed, case .hovering = mode, !magnifierView.isHidden {
-            magnifierView.toggleColorFormat()
+        if shiftJustPressed, case .hovering = mode, let mag = magnifierView, !mag.isHidden {
+            mag.toggleColorFormat()
         }
 
-        // Holding/releasing Option during idle hover toggles the precision magnifier on demand.
         if case .hovering = mode, !isSelectionLockedElsewhere, let mouse = currentMouseLocal {
             syncHoverMagnifierVisibility(at: mouse)
         }
 
-        // Releasing/holding Option during active drag/move/resize refreshes magnetic guides immediately.
         if isOptionHeld && !activeSnapGuides.isEmpty {
             activeSnapGuides = []
             needsDisplay = true
@@ -281,7 +686,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     // MARK: - Mouse & Scroll Events
 
     public override func scrollWheel(with event: NSEvent) {
-        guard !isSelectionLockedElsewhere else { return }
+        guard !isSelectionLockedElsewhere, !isReannotateMode else { return }
         guard case .hovering = mode else { return }
 
         if event.hasPreciseScrollingDeltas {
@@ -308,6 +713,32 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // Handle cursor while Beautify popover is open
+        if !beautifyPopover.isHidden {
+            NSCursor.arrow.set()
+            return
+        }
+
+        // Handle cursor & hover highlight during Smart Privacy Redact review
+        if !pendingPrivacyHits.isEmpty {
+            if privacyReviewBar.containsInteractivePoint(localPoint) {
+                NSCursor.arrow.set()
+                return
+            }
+            let hitIndex = hitTestPrivacyHitIndex(atViewPoint: localPoint)
+            let newID = hitIndex.map { pendingPrivacyHits[$0].id }
+            if newID != hoveredPrivacyHitID {
+                hoveredPrivacyHitID = newID
+                needsDisplay = true
+            }
+            if newID != nil {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            return
+        }
+
         switch mode {
         case .hovering:
             window?.makeKey()
@@ -317,7 +748,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
 
         case .selected:
-            let newHoveredHandle = hitTestResizeHandle(at: localPoint)
+            let newHoveredHandle = isReannotateMode ? nil : hitTestResizeHandle(at: localPoint)
             if newHoveredHandle != hoveredHandle {
                 hoveredHandle = newHoveredHandle
                 needsDisplay = true
@@ -333,7 +764,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         if case .hovering = mode {
             hoveredHierarchy = nil
             hoveredRectLocal = nil
-            magnifierView.isHidden = true
+            magnifierView?.isHidden = true
             needsDisplay = true
         } else if hoveredHandle != nil {
             hoveredHandle = nil
@@ -351,26 +782,34 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             window?.makeFirstResponder(self)
             return
         }
+        if !pendingPrivacyHits.isEmpty {
+            cancelPendingPrivacyReview()
+            return
+        }
+        if !beautifyPopover.isHidden {
+            beautifyPopover.dismiss()
+            window?.makeFirstResponder(self)
+            return
+        }
         if toolbarView.dismissTransientPopovers() {
             return
         }
 
         if isSelectionActive() {
-            // Right-clicking inside selection while a drawing tool is active returns to select mode;
-            // right-clicking outside or in select mode resets cleanly back to hover!
             if selectionRect.contains(localPoint) && activeTool != .select {
                 activeTool = .select
                 selectedAnnotationID = nil
                 syncToolbarState()
                 updateCursorForSelectedMode(at: localPoint)
                 needsDisplay = true
+            } else if isReannotateMode {
+                delegate?.overlayViewDidRequestCancel(self)
             } else {
                 resetToHoverMode()
             }
             return
         }
 
-        // Right-click during idle hover exits immediately.
         delegate?.overlayViewDidRequestCancel(self)
     }
 
@@ -380,17 +819,43 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         currentMouseLocal = localPoint
         syncModifiers(from: event)
 
-        // Ignore clicks on visible toolbar or detached popover capsules.
+        // 1. Beautify popover active: let it handle inside clicks; clicking outside closes it cleanly.
+        if !beautifyPopover.isHidden {
+            if beautifyPopover.containsInteractivePoint(localPoint) {
+                return
+            }
+            beautifyPopover.dismiss()
+            window?.makeFirstResponder(self)
+            if !toolbarView.containsInteractivePoint(localPoint) {
+                return
+            }
+        }
+
+        // 2. Smart Privacy Redact interactive review mode: click any hit box/tag to toggle it ON/OFF!
+        if !pendingPrivacyHits.isEmpty {
+            if privacyReviewBar.containsInteractivePoint(localPoint) {
+                return
+            }
+            if let hitIdx = hitTestPrivacyHitIndex(atViewPoint: localPoint) {
+                pendingPrivacyHits[hitIdx].isSelected.toggle()
+                updatePrivacyReviewBar()
+                needsDisplay = true
+                return
+            }
+            return
+        }
+
+        // 3. Ignore clicks on visible toolbar or detached popover capsules.
         if toolbarView.containsInteractivePoint(localPoint) {
             return
         }
 
-        // Dismiss open quick-actions popover if user clicks outside it on the canvas.
+        // 4. Dismiss open quick-actions popover if user clicks outside it on the canvas.
         if toolbarView.dismissTransientPopovers() {
             return
         }
 
-        // If an inline text field is active and user clicked outside it, commit it first.
+        // 5. Commit active inline text field when clicking outside it.
         if let textField = activeTextField {
             if !textField.frame.contains(localPoint) {
                 commitActiveTextFieldIfNeeded()
@@ -408,6 +873,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         switch mode {
         case .hovering:
+            guard !isReannotateMode else { return }
             mode = .draggingNewSelection(anchor: localPoint)
             selectionRect = CGRect(origin: localPoint, size: .zero)
             activeSnapGuides = []
@@ -415,8 +881,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             needsDisplay = true
 
         case .selected:
-            // 1. Check 8 resize handles first (available regardless of active annotation tool).
-            if let handle = hitTestResizeHandle(at: localPoint) {
+            // Resize handles (disabled in single-image Re-Annotate mode to preserve 1:1 image crop)
+            if !isReannotateMode, let handle = hitTestResizeHandle(at: localPoint) {
                 selectedAnnotationID = nil
                 mode = .resizingSelection(handle: handle, startMouse: localPoint, initialRect: selectionRect)
                 activeSnapGuides = []
@@ -436,10 +902,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
             let selPoint = viewToSelectionPoint(localPoint)
 
-            // 2. Double-click inside selection copies & finishes cleanly regardless of active tool
-            // (inline text editing is already returned early above).
+            // Double-click inside selection copies & finishes cleanly regardless of active tool.
             if event.clickCount == 2 {
-                // Undo accidental single-click step badge created moments earlier by click 1.
                 if activeTool == .stepNumber,
                    let recentID = lastStepCreatedID,
                    CFAbsoluteTimeGetCurrent() - lastStepClickTime < 0.45,
@@ -454,7 +918,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 return
             }
 
-            // 3. Command-hold temporarily allows dragging existing annotations even while a drawing tool is active.
+            // Command-hold temporarily allows moving existing annotations even while a drawing tool is active.
             let effectiveTool: AnnotationTool = isCommandHeld ? .select : activeTool
 
             switch effectiveTool {
@@ -467,12 +931,15 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                     invalidateRenderCache(excludingAnnotationID: hitID)
                     NSCursor.closedHand.set()
                     needsDisplay = true
-                } else {
+                } else if !isReannotateMode {
                     selectedAnnotationID = nil
                     mode = .movingSelection(startMouse: localPoint, initialRect: selectionRect)
                     activeSnapGuides = []
                     toolbarView.isHidden = true
                     NSCursor.closedHand.set()
+                    needsDisplay = true
+                } else {
+                    selectedAnnotationID = nil
                     needsDisplay = true
                 }
 
@@ -549,13 +1016,17 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             if isShiftHeld {
                 rawRect = squareConstrainedRect(anchor: anchor, current: localPoint)
             }
-            let snap = boundaryEngine.snapDrawRect(
-                rawRect,
-                anchorPoint: anchor,
-                bypass: isOptionHeld || isShiftHeld
-            )
-            selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
-            activeSnapGuides = snap.guides
+            if let engine = boundaryEngine {
+                let snap = engine.snapDrawRect(
+                    rawRect,
+                    anchorPoint: anchor,
+                    bypass: isOptionHeld || isShiftHeld
+                )
+                selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
+                activeSnapGuides = snap.guides
+            } else {
+                selectionRect = CoordinateMapper.clampRect(rawRect, to: bounds)
+            }
             showPrecisionMagnifier(at: localPoint)
             needsDisplay = true
 
@@ -565,12 +1036,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             var moved = initialRect.offsetBy(dx: dx, dy: dy)
             moved.origin.x = min(max(moved.origin.x, bounds.minX), bounds.maxX - moved.width)
             moved.origin.y = min(max(moved.origin.y, bounds.minY), bounds.maxY - moved.height)
-            let snap = boundaryEngine.snapMoveRect(moved, bypass: isOptionHeld)
-            var snapped = snap.rect
-            snapped.origin.x = min(max(snapped.origin.x, bounds.minX), bounds.maxX - snapped.width)
-            snapped.origin.y = min(max(snapped.origin.y, bounds.minY), bounds.maxY - snapped.height)
-            selectionRect = snapped
-            activeSnapGuides = snap.guides
+            if let engine = boundaryEngine {
+                let snap = engine.snapMoveRect(moved, bypass: isOptionHeld)
+                var snapped = snap.rect
+                snapped.origin.x = min(max(snapped.origin.x, bounds.minX), bounds.maxX - snapped.width)
+                snapped.origin.y = min(max(snapped.origin.y, bounds.minY), bounds.maxY - snapped.height)
+                selectionRect = snapped
+                activeSnapGuides = snap.guides
+            } else {
+                selectionRect = moved
+            }
             invalidateRenderCache()
             needsDisplay = true
 
@@ -584,13 +1059,17 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             if isShiftHeld && handle.isCorner {
                 updated = aspectConstrainedResize(initialRect: initialRect, candidate: updated, handle: handle)
             }
-            let snap = boundaryEngine.snapResizeRect(
-                updated,
-                activeEdges: handle.activeEdges,
-                bypass: isOptionHeld || isShiftHeld
-            )
-            selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
-            activeSnapGuides = snap.guides
+            if let engine = boundaryEngine {
+                let snap = engine.snapResizeRect(
+                    updated,
+                    activeEdges: handle.activeEdges,
+                    bypass: isOptionHeld || isShiftHeld
+                )
+                selectionRect = CoordinateMapper.clampRect(snap.rect, to: bounds)
+                activeSnapGuides = snap.guides
+            } else {
+                selectionRect = CoordinateMapper.clampRect(updated, to: bounds)
+            }
             showPrecisionMagnifier(at: localPoint)
             invalidateRenderCache()
             needsDisplay = true
@@ -625,7 +1104,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         switch mode {
         case .draggingNewSelection(let anchor):
             activeSnapGuides = []
-            boundaryEngine.resetMagneticStickyState()
+            boundaryEngine?.resetMagneticStickyState()
             let draggedRect = normalizedRect(from: anchor, to: localPoint)
             if draggedRect.width >= 6 && draggedRect.height >= 6 {
                 let finalRect = selectionRect.width >= 6 && selectionRect.height >= 6
@@ -640,7 +1119,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         case .movingSelection:
             activeSnapGuides = []
-            boundaryEngine.resetMagneticStickyState()
+            boundaryEngine?.resetMagneticStickyState()
             mode = .selected
             invalidateRenderCache()
             showAndPositionToolbar(animated: false)
@@ -649,9 +1128,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         case .resizingSelection(_, _, let initialRect):
             activeSnapGuides = []
-            boundaryEngine.resetMagneticStickyState()
+            boundaryEngine?.resetMagneticStickyState()
             mode = .selected
-            magnifierView.isHidden = true
+            magnifierView?.isHidden = true
             let netOriginShift = CGSize(
                 width: initialRect.origin.x - selectionRect.origin.x,
                 height: initialRect.origin.y - selectionRect.origin.y
@@ -711,23 +1190,48 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-        // 3-Stage Esc
+        // Progressive Esc
         if keyCode == 53 {
             handleEscapeKey()
             return
         }
 
-        // Return / Numpad Enter -> Instant Copy & Finish
+        // Return / Numpad Enter
         if keyCode == 36 || keyCode == 76 {
+            if !beautifyPopover.isHidden {
+                beautifyPopover.triggerPrimaryCopy()
+                return
+            }
+            if !pendingPrivacyHits.isEmpty {
+                confirmPendingPrivacyRedaction()
+                return
+            }
+            if flags.contains(.shift) {
+                if hasActiveSelectionOrHover() {
+                    triggerSaveAndCopyPath()
+                }
+                return
+            }
             if hasActiveSelectionOrHover() {
                 triggerCopyAndFinish()
             }
             return
         }
 
+        // While reviewing privacy hits or Beautify popover, block unrelated canvas shortcuts.
+        if !pendingPrivacyHits.isEmpty {
+            return
+        }
+        if !beautifyPopover.isHidden {
+            if flags.contains(.command), chars == "c" {
+                beautifyPopover.triggerPrimaryCopy()
+            }
+            return
+        }
+
         // Tab / Shift+Tab -> cycle nested boundary levels in hover mode
         if keyCode == 48 {
-            if case .hovering = mode, !isSelectionLockedElsewhere {
+            if case .hovering = mode, !isSelectionLockedElsewhere, !isReannotateMode {
                 stepBoundaryLevel(delta: flags.contains(.shift) ? -1 : 1)
             }
             return
@@ -735,7 +1239,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         // Space -> toggle Full Screen <-> Snapped region
         if keyCode == 49 {
-            toggleFullScreenSelection()
+            if !isReannotateMode {
+                toggleFullScreenSelection()
+            }
             return
         }
 
@@ -786,6 +1292,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             case "5": toggleToolShortcut(.text); return
             case "6": toggleToolShortcut(.stepNumber); return
             case "7": togglePrivacyShortcut(); return
+            case "d":
+                if hasActiveSelectionOrHover() {
+                    triggerSmartPrivacyRedact()
+                }
+                return
+            case "b":
+                if hasActiveSelectionOrHover() {
+                    triggerBeautifyPopover()
+                }
+                return
             case "c":
                 copyColorUnderCursor()
                 return
@@ -800,12 +1316,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 }
                 return
             case "v":
-                if hasActiveSelectionOrHover() {
+                if !isReannotateMode, hasActiveSelectionOrHover() {
                     triggerSwitchToRecord()
                 }
                 return
             case "t":
-                if hasActiveSelectionOrHover() {
+                if !isReannotateMode, hasActiveSelectionOrHover() {
                     performAutoTrim(mode: flags.contains(.shift) ? .smartPadded : .tight)
                 }
                 return
@@ -815,6 +1331,160 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
 
         super.keyDown(with: event)
+    }
+
+    // MARK: - Wave 2: Smart Privacy Redact (`D`)
+
+    private func triggerSmartPrivacyRedact() {
+        commitActiveTextFieldIfNeeded()
+        beautifyPopover.dismiss()
+        _ = toolbarView.dismissTransientPopovers()
+
+        if case .hovering = mode {
+            let target = effectiveSelectionRect()
+            guard target.width >= 8, target.height >= 8 else { return }
+            lockSelection(target)
+        }
+        guard isSelectionActive() else { return }
+
+        guard let snapshot = makeExportSnapshot(selectionRect: selectionRect, annotations: document.items),
+              let renderedCrop = snapshot.render()
+        else {
+            flashTransientStatus("无法扫描当前选区", durationMs: 1100)
+            return
+        }
+
+        privacyScanTask?.cancel()
+        isScanningPrivacy = true
+        pendingPrivacyHits = []
+        privacyReviewBar.isHidden = true
+        setPersistentStatus("正在识别敏感信息...")
+
+        let targetSelectionSize = selectionRect.size
+        privacyScanTask = Task { @MainActor [weak self] in
+            do {
+                let hits = try await PrivacyBoundaryDetector.detect(
+                    in: renderedCrop,
+                    selectionSizeLocal: targetSelectionSize
+                )
+                guard !Task.isCancelled, let self else { return }
+                self.isScanningPrivacy = false
+                if hits.isEmpty {
+                    self.flashTransientStatus("未发现敏感信息", durationMs: 1300)
+                } else {
+                    self.transientStatusBadge = nil
+                    self.pendingPrivacyHits = hits
+                    self.activeTool = .select
+                    self.selectedAnnotationID = nil
+                    self.syncToolbarState()
+                    self.toolbarView.isHidden = true
+                    self.updatePrivacyReviewBar()
+                    self.needsDisplay = true
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.isScanningPrivacy = false
+                self.flashTransientStatus("敏感信息识别失败", durationMs: 1200)
+            }
+        }
+    }
+
+    private func updatePrivacyReviewBar() {
+        let total = pendingPrivacyHits.count
+        let selected = pendingPrivacyHits.filter(\.isSelected).count
+        privacyReviewBar.update(
+            totalCount: total,
+            selectedCount: selected,
+            around: selectionRect,
+            in: bounds
+        )
+    }
+
+    private func confirmPendingPrivacyRedaction() {
+        guard !pendingPrivacyHits.isEmpty else { return }
+        let items = PrivacyBoundaryDetector.makeRedactionAnnotations(
+            from: pendingPrivacyHits,
+            tool: .mosaic,
+            mosaicScale: 14.0
+        )
+        pendingPrivacyHits = []
+        hoveredPrivacyHitID = nil
+        privacyReviewBar.isHidden = true
+        showAndPositionToolbar(animated: false)
+
+        if !items.isEmpty {
+            document.addBatch(items)
+            selectedAnnotationID = nil
+            invalidateRenderCache()
+            syncToolbarState()
+            flashTransientStatus("已打码 \(items.count) 处 (⌘Z 撤销)", durationMs: 1400)
+        }
+        needsDisplay = true
+    }
+
+    private func cancelPendingPrivacyReview() {
+        pendingPrivacyHits = []
+        hoveredPrivacyHitID = nil
+        privacyReviewBar.isHidden = true
+        showAndPositionToolbar(animated: false)
+        needsDisplay = true
+    }
+
+    private func hitTestPrivacyHitIndex(atViewPoint viewPoint: CGPoint) -> Int? {
+        for (idx, hit) in pendingPrivacyHits.enumerated().reversed() {
+            let boxInView = hit.localRect.offsetBy(dx: selectionRect.origin.x, dy: selectionRect.origin.y)
+            let tagRect = privacyTagRect(for: hit, boxInView: boxInView)
+            if boxInView.insetBy(dx: -3, dy: -3).contains(viewPoint) || tagRect.contains(viewPoint) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func privacyTagRect(for hit: PrivacyHit, boxInView: CGRect) -> CGRect {
+        let label = hit.category.displayName
+        let font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        let textSize = (label as NSString).size(withAttributes: [.font: font])
+        let w = ceil(textSize.width) + 10
+        let h: CGFloat = 16
+        var y = boxInView.maxY + 2
+        if y + h > selectionRect.maxY - 2 {
+            y = max(selectionRect.minY + 2, boxInView.maxY - h - 2)
+        }
+        let x = min(max(boxInView.minX, selectionRect.minX + 2), max(selectionRect.minX + 2, selectionRect.maxX - w - 2))
+        return CGRect(x: x.rounded(), y: y.rounded(), width: w, height: h)
+    }
+
+    // MARK: - Wave 2: Instant Beautify (`B`)
+
+    private func triggerBeautifyPopover() {
+        commitActiveTextFieldIfNeeded()
+        _ = toolbarView.dismissTransientPopovers()
+        if !pendingPrivacyHits.isEmpty {
+            cancelPendingPrivacyReview()
+        }
+
+        if case .hovering = mode {
+            let target = effectiveSelectionRect()
+            guard target.width >= 8, target.height >= 8 else { return }
+            lockSelection(target)
+        }
+        guard isSelectionActive() else { return }
+
+        guard let snapshot = makeExportSnapshot(selectionRect: selectionRect, annotations: document.items),
+              let rendered = snapshot.render()
+        else {
+            flashTransientStatus("无法生成美化预览", durationMs: 1000)
+            return
+        }
+
+        beautifyPopover.present(
+            sourceImage: rendered,
+            backingScale: snapshot.backingScale,
+            selectionRect: selectionRect,
+            toolbarRect: toolbarView.mainBarFrameInOverlay,
+            in: bounds
+        )
     }
 
     // MARK: - Inline Text Editing (Clean Frameless Shadow-Backed Typography)
@@ -957,6 +1627,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         switch action {
         case .selectTool(let tool):
             commitActiveTextFieldIfNeeded()
+            beautifyPopover.dismiss()
             activeTool = tool
             if tool == .mosaic || tool == .blur {
                 lastPrivacyTool = tool
@@ -997,13 +1668,31 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             triggerOCR()
 
         case .switchToRecord:
-            triggerSwitchToRecord()
+            if !isReannotateMode {
+                triggerSwitchToRecord()
+            }
+
+        case .smartRedact:
+            triggerSmartPrivacyRedact()
+
+        case .beautify:
+            triggerBeautifyPopover()
 
         case .autoTrimTight:
-            performAutoTrim(mode: .tight)
+            if !isReannotateMode {
+                performAutoTrim(mode: .tight)
+            }
 
         case .autoTrimPadded:
-            performAutoTrim(mode: .smartPadded)
+            if !isReannotateMode {
+                performAutoTrim(mode: .smartPadded)
+            }
+
+        case .saveAndCopyPath:
+            triggerSaveAndCopyPath()
+
+        case .copyBase64:
+            triggerCopyBase64()
 
         case .save:
             triggerSave()
@@ -1054,6 +1743,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func copyColorUnderCursor() {
+        guard let capture else { return }
         let localPoint = currentMouseLocal ?? {
             let mouse = NSEvent.mouseLocation
             return CGPoint(
@@ -1076,7 +1766,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
 
         let formatted: String
-        if magnifierView.showRGBFormat {
+        if magnifierView?.showRGBFormat == true {
             let r = Int((color.r * 255).rounded())
             let g = Int((color.g * 255).rounded())
             let b = Int((color.b * 255).rounded())
@@ -1088,12 +1778,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(formatted, forType: .string)
-        magnifierView.flashCopiedFeedback(formatted)
+        magnifierView?.flashCopiedFeedback(formatted)
         flashTransientStatus("已复制 \(formatted)", durationMs: 1000)
         delegate?.overlayView(self, didCopyColorHex: formatted)
     }
 
     private func performAutoTrim(mode trimMode: AutoTrimMode) {
+        guard let boundaryEngine else { return }
         commitActiveTextFieldIfNeeded()
         if case .hovering = mode {
             let target = effectiveSelectionRect()
@@ -1180,6 +1871,20 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         delegate?.overlayView(self, didRequestSave: rect, annotations: document.items)
     }
 
+    private func triggerSaveAndCopyPath() {
+        commitActiveTextFieldIfNeeded()
+        let rect = effectiveSelectionRect()
+        guard rect.width >= 4, rect.height >= 4 else { return }
+        delegate?.overlayView(self, didRequestSaveAndCopyPath: rect, annotations: document.items)
+    }
+
+    private func triggerCopyBase64() {
+        commitActiveTextFieldIfNeeded()
+        let rect = effectiveSelectionRect()
+        guard rect.width >= 4, rect.height >= 4 else { return }
+        delegate?.overlayView(self, didRequestCopyBase64: rect, annotations: document.items)
+    }
+
     private func triggerPin() {
         commitActiveTextFieldIfNeeded()
         let rect = effectiveSelectionRect()
@@ -1208,32 +1913,56 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         ctx.saveGState()
         defer { ctx.restoreGState() }
 
-        // 1. Frozen Retina screenshot fills the display.
-        ctx.interpolationQuality = .none
-        ctx.draw(capture.image, in: bounds)
-
         let activeRect = currentHighlightRect()
 
-        // 2. Airy 36% dim scrim outside selection (or full screen when passive).
-        ctx.saveGState()
-        ctx.setFillColor(SnapCastPalette.scrimColor.cgColor)
-        if let rect = activeRect, rect.width >= 1, rect.height >= 1 {
-            let scrimPath = CGMutablePath()
-            scrimPath.addRect(bounds)
-            scrimPath.addRect(rect)
-            ctx.addPath(scrimPath)
-            ctx.fillPath(using: .evenOdd)
-        } else {
+        // 1. Background image (normal frozen Retina screen vs translucent dimmed desk for Re-Annotate)
+        if let capture {
+            ctx.interpolationQuality = .none
+            ctx.draw(capture.image, in: bounds)
+
+            ctx.saveGState()
+            ctx.setFillColor(SnapCastPalette.scrimColor.cgColor)
+            if let rect = activeRect, rect.width >= 1, rect.height >= 1 {
+                let scrimPath = CGMutablePath()
+                scrimPath.addRect(bounds)
+                scrimPath.addRect(rect)
+                ctx.addPath(scrimPath)
+                ctx.fillPath(using: .evenOdd)
+            } else {
+                ctx.fill(bounds)
+            }
+            ctx.restoreGState()
+        } else if let reannotate = reannotateSourceImage {
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.52).cgColor)
             ctx.fill(bounds)
+            ctx.restoreGState()
+
+            if let rect = activeRect, rect.width >= 1, rect.height >= 1 {
+                ctx.saveGState()
+                ctx.setShadow(
+                    offset: CGSize(width: 0, height: -8),
+                    blur: 26,
+                    color: NSColor.black.withAlphaComponent(0.55).cgColor
+                )
+                ctx.setFillColor(NSColor.black.cgColor)
+                ctx.fill(rect)
+                ctx.restoreGState()
+
+                ctx.saveGState()
+                ctx.clip(to: rect)
+                ctx.interpolationQuality = .high
+                ctx.draw(reannotate, in: rect)
+                ctx.restoreGState()
+            }
         }
-        ctx.restoreGState()
 
         guard let rect = activeRect, rect.width >= 1, rect.height >= 1 else {
             lastDimensionBadgeRect = .zero
             return
         }
 
-        // 3. Render committed annotations inside selection via SnapCastCore's AnnotationRenderer (WYSIWYG).
+        // 2. Render committed annotations inside selection via SnapCastCore's AnnotationRenderer (WYSIWYG).
         if isSelectionActive() {
             ensureRenderedSelectionImage()
             if let rendered = cachedSelectionImage {
@@ -1276,28 +2005,42 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             }
         }
 
+        // 3. Smart Privacy Redact interactive hit review overlay boxes & clickable category tags.
+        if !pendingPrivacyHits.isEmpty {
+            drawPendingPrivacyHits(in: ctx, selectionRect: rect)
+        }
+
         // 4. Crisp 1pt Feishu-blue magnetic alignment hairlines during active drag/move/resize.
         if !activeSnapGuides.isEmpty {
             drawSnapGuides(in: ctx)
         }
 
-        // 5. Crisp solid 2px Feishu-blue selection frame (zero neon glow blur, zero double hairline).
+        // 5. Crisp solid 2px Feishu-blue selection frame.
         ctx.saveGState()
         ctx.setStrokeColor(SnapCastPalette.feishuBlue.cgColor)
         ctx.setLineWidth(SnapCastPalette.selectionBorderWidth)
         ctx.stroke(rect.insetBy(dx: -0.5, dy: -0.5))
         ctx.restoreGState()
 
-        // 6. Clean circular 8 resize handles once selection is locked.
-        if case .selected = mode {
-            drawResizeHandles(in: ctx, for: rect)
-        } else if case .resizingSelection = mode {
-            drawResizeHandles(in: ctx, for: rect)
+        // 6. Clean circular 8 resize handles once selection is locked (hidden in Re-Annotate / privacy review).
+        if !isReannotateMode && pendingPrivacyHits.isEmpty {
+            if case .selected = mode {
+                drawResizeHandles(in: ctx, for: rect)
+            } else if case .resizingSelection = mode {
+                drawResizeHandles(in: ctx, for: rect)
+            }
         }
 
-        // 7. Minimalist `W × H` pill (plus brief secondary status ONLY when cycling levels / trimming).
-        let pxWidth = max(Int((rect.width * capture.backingScaleFactor).rounded()), 1)
-        let pxHeight = max(Int((rect.height * capture.backingScaleFactor).rounded()), 1)
+        // 7. Minimalist `W × H` pill (+ brief status badge for cycling, trimming, or privacy scanning).
+        let (pxWidth, pxHeight): (Int, Int)
+        if let reannotate = reannotateSourceImage {
+            pxWidth = reannotate.width
+            pxHeight = reannotate.height
+        } else {
+            pxWidth = max(Int((rect.width * backingScaleFactor).rounded()), 1)
+            pxHeight = max(Int((rect.height * backingScaleFactor).rounded()), 1)
+        }
+
         lastDimensionBadgeRect = CompactPillBadge.draw(
             primary: "\(pxWidth) × \(pxHeight)",
             secondary: transientStatusBadge,
@@ -1305,6 +2048,63 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             in: bounds,
             context: ctx
         )
+    }
+
+    private func drawPendingPrivacyHits(in ctx: CGContext, selectionRect rect: CGRect) {
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        defer { ctx.restoreGState() }
+
+        let tagFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+
+        for hit in pendingPrivacyHits {
+            let box = hit.localRect.offsetBy(dx: rect.origin.x, dy: rect.origin.y)
+            let isHovered = (hoveredPrivacyHitID == hit.id)
+            let boxPath = CGPath(roundedRect: box, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+
+            if hit.isSelected {
+                ctx.setFillColor(SnapCastPalette.dangerRed.withAlphaComponent(isHovered ? 0.34 : 0.24).cgColor)
+                ctx.addPath(boxPath)
+                ctx.fillPath()
+
+                ctx.setStrokeColor(SnapCastPalette.dangerRed.withAlphaComponent(0.95).cgColor)
+                ctx.setLineWidth(isHovered ? 2.0 : 1.5)
+                ctx.setLineDash(phase: 0, lengths: [])
+                ctx.addPath(boxPath)
+                ctx.strokePath()
+            } else {
+                ctx.setFillColor(NSColor.black.withAlphaComponent(isHovered ? 0.16 : 0.08).cgColor)
+                ctx.addPath(boxPath)
+                ctx.fillPath()
+
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor)
+                ctx.setLineWidth(1.1)
+                ctx.setLineDash(phase: 0, lengths: [3.5, 2.5])
+                ctx.addPath(boxPath)
+                ctx.strokePath()
+            }
+
+            // Tiny clickable category chip (`密钥` / `手机号` / `邮箱` / `内网IP` / `二维码`)
+            let tagRect = privacyTagRect(for: hit, boxInView: box)
+            let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            let chipFill = hit.isSelected
+                ? SnapCastPalette.dangerRed.withAlphaComponent(0.94)
+                : NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.78)
+            ctx.setFillColor(chipFill.cgColor)
+            ctx.addPath(tagPath)
+            ctx.fillPath()
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: tagFont,
+                .foregroundColor: NSColor.white.withAlphaComponent(hit.isSelected ? 1.0 : 0.65)
+            ]
+            let attr = NSAttributedString(string: hit.category.displayName, attributes: attrs)
+            let textSize = attr.size()
+            attr.draw(at: NSPoint(
+                x: tagRect.minX + ((tagRect.width - textSize.width) / 2).rounded(),
+                y: tagRect.minY + ((tagRect.height - textSize.height) / 2).rounded()
+            ))
+        }
     }
 
     private func drawSnapGuides(in ctx: CGContext) {
@@ -1385,11 +2185,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             ctx.strokePath()
 
         case .text:
-            // Clean shadow-backed typography (no opaque box clutter during drag preview)
             let origin = CGPoint(x: item.rect.origin.x + ox, y: item.rect.origin.y + oy)
             let font = NSFont.systemFont(ofSize: item.textFontSize, weight: .bold)
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.65)
+            shadow.shadowColor = item.color.relativeLuminance < 0.35
+                ? NSColor.white.withAlphaComponent(0.75)
+                : NSColor.black.withAlphaComponent(0.65)
             shadow.shadowBlurRadius = 3.0
             shadow.shadowOffset = NSSize(width: 0, height: -1)
             let attrs: [NSAttributedString.Key: Any] = [
@@ -1422,13 +2223,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             if cachedDraftFilterImage == nil || (now - lastLiveFilterRenderTime >= 0.04) {
                 lastLiveFilterRenderTime = now
                 let baseItems = document.items.filter { $0.id != item.id }
-                cachedDraftFilterImage = AnnotationRenderer.render(
-                    baseImage: capture.image,
-                    cropRectLocal: selectionRect,
-                    screenSize: capture.screen.frame.size,
-                    backingScale: capture.backingScaleFactor,
+                cachedDraftFilterImage = makeExportSnapshot(
+                    selectionRect: selectionRect,
                     annotations: baseItems + [item]
-                )
+                )?.render()
             }
             if let liveImg = cachedDraftFilterImage {
                 ctx.interpolationQuality = .high
@@ -1496,6 +2294,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     // MARK: - Boundary Engine & Mode Helpers
 
     private func updateHover(at localPoint: CGPoint) {
+        guard let boundaryEngine else { return }
         let hierarchy = boundaryEngine.updateHover(localPoint: localPoint) { [weak self] refined in
             guard let self else { return }
             guard case .hovering = self.mode, !self.isSelectionLockedElsewhere, !self.isFullScreenHoverOverride else {
@@ -1522,6 +2321,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func stepBoundaryLevel(delta: Int) {
+        guard let boundaryEngine else { return }
         isFullScreenHoverOverride = false
         guard let candidate = boundaryEngine.stepLevel(delta: delta) else { return }
         hoveredHierarchy = boundaryEngine.currentHierarchy
@@ -1536,16 +2336,17 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         if showMagnifierOnHover || isOptionHeld {
             showPrecisionMagnifier(at: localPoint)
         } else {
-            magnifierView.isHidden = true
+            magnifierView?.isHidden = true
         }
     }
 
     private func showPrecisionMagnifier(at localPoint: CGPoint) {
+        guard let magnifierView else { return }
         magnifierView.isHidden = false
         var avoid: [CGRect] = []
         if let rect = currentHighlightRect(), rect.width >= 1, rect.height >= 1 {
-            let pxWidth = max(Int((rect.width * capture.backingScaleFactor).rounded()), 1)
-            let pxHeight = max(Int((rect.height * capture.backingScaleFactor).rounded()), 1)
+            let pxWidth = max(Int((rect.width * backingScaleFactor).rounded()), 1)
+            let pxHeight = max(Int((rect.height * backingScaleFactor).rounded()), 1)
             let badgeRect = CompactPillBadge.layoutRect(
                 primary: "\(pxWidth) × \(pxHeight)",
                 secondary: transientStatusBadge,
@@ -1557,6 +2358,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             avoid.append(lastDimensionBadgeRect)
         }
         magnifierView.update(cursorLocalPoint: localPoint, containerBounds: bounds, avoidRects: avoid)
+    }
+
+    private func setPersistentStatus(_ text: String) {
+        transientStatusClearTask?.cancel()
+        transientStatusBadge = text
+        needsDisplay = true
     }
 
     private func flashTransientStatus(_ text: String, durationMs: Int) {
@@ -1578,7 +2385,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         hoveredRectLocal = nil
         isFullScreenHoverOverride = false
         activeSnapGuides = []
-        magnifierView.isHidden = true
+        magnifierView?.isHidden = true
         invalidateRenderCache()
         syncToolbarState()
         showAndPositionToolbar(animated: true)
@@ -1588,6 +2395,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
     private func resetToHoverMode() {
         cancelActiveTextField()
+        cancelPendingTasks()
+        pendingPrivacyHits = []
+        hoveredPrivacyHitID = nil
+        privacyReviewBar.isHidden = true
         _ = toolbarView.dismissTransientPopovers()
         mode = .hovering
         selectionRect = .zero
@@ -1598,17 +2409,17 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         draftAnnotation = nil
         hoveredHandle = nil
         activeSnapGuides = []
-        boundaryEngine.resetMagneticStickyState()
+        boundaryEngine?.resetMagneticStickyState()
         cachedSelectionImage = nil
         cachedSelectionItems = []
         cachedDraftFilterImage = nil
         toolbarView.isHidden = true
-        magnifierView.isHidden = true
+        magnifierView?.isHidden = true
         delegate?.overlayViewDidClearSelection(self)
 
         let localMouse = currentMouseLocal ?? {
             let pt = NSEvent.mouseLocation
-            return CGPoint(x: pt.x - capture.screen.frame.origin.x, y: pt.y - capture.screen.frame.origin.y)
+            return CGPoint(x: pt.x - targetScreen.frame.origin.x, y: pt.y - targetScreen.frame.origin.y)
         }()
         if bounds.contains(localMouse) {
             updateHover(at: localMouse)
@@ -1651,13 +2462,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             cachedSelectionRect = selectionRect
             cachedSelectionItems = filtered
             if !filtered.isEmpty {
-                cachedSelectionImage = AnnotationRenderer.render(
-                    baseImage: capture.image,
-                    cropRectLocal: selectionRect,
-                    screenSize: capture.screen.frame.size,
-                    backingScale: capture.backingScaleFactor,
+                cachedSelectionImage = makeExportSnapshot(
+                    selectionRect: selectionRect,
                     annotations: filtered
-                )
+                )?.render()
             }
         }
     }
@@ -1685,13 +2493,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
         cachedSelectionRect = selectionRect
         cachedSelectionItems = renderItems
-        cachedSelectionImage = AnnotationRenderer.render(
-            baseImage: capture.image,
-            cropRectLocal: selectionRect,
-            screenSize: capture.screen.frame.size,
-            backingScale: capture.backingScaleFactor,
+        cachedSelectionImage = makeExportSnapshot(
+            selectionRect: selectionRect,
             annotations: renderItems
-        )
+        )?.render()
     }
 
     private func effectiveItemsForRender() -> [AnnotationItem] {
@@ -2000,7 +2805,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             NSCursor.arrow.set()
             return
         }
-        if let handle = hitTestResizeHandle(at: localPoint) {
+        if !isReannotateMode, let handle = hitTestResizeHandle(at: localPoint) {
             switch handle {
             case .left, .right:
                 NSCursor.resizeLeftRight.set()
@@ -2021,8 +2826,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             let selPoint = viewToSelectionPoint(localPoint)
             if document.hitTest(point: selPoint, tolerance: 8.0) != nil {
                 NSCursor.pointingHand.set()
-            } else {
+            } else if !isReannotateMode {
                 NSCursor.openHand.set()
+            } else {
+                NSCursor.arrow.set()
             }
         case .text:
             NSCursor.iBeam.set()

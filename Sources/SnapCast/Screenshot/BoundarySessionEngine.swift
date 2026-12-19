@@ -286,6 +286,17 @@ public final class BoundarySessionEngine {
         )
     }
 
+    /// Measures 4-way visual pixel distances from `localPoint` (screen-local AppKit points)
+    /// using the precomputed `VisualBoundaryMap` (building lazily if `prepareAsync()` hasn't completed yet).
+    public func measureRuler(at localPoint: CGPoint) -> PixelRulerMeasurement? {
+        guard !isTornDown else { return nil }
+        if visualMap == nil {
+            visualMap = VisualBoundaryMap.build(from: frozenImage, screenSize: screenFrame.size)
+        }
+        guard let map = visualMap else { return nil }
+        return PixelRulerEngine.measure(at: localPoint, in: map)
+    }
+
     /// Cancels all async preprocessing/AX tasks and immediately frees ~25MB visual map buffers.
     public func teardown() {
         isTornDown = true

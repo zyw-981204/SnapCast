@@ -54,6 +54,9 @@ public struct RecordingSelectionOptions: Sendable, Equatable {
     public var recordMicrophone: Bool
     public var showCursor: Bool
     public var countdownEnabled: Bool
+    public var showClickRipple: Bool
+    public var showKeystrokeHUD: Bool
+    public var showWebcamPiP: Bool
 
     public var activeFPS: Int {
         format == .mp4 ? mp4FPS : gifFPS
@@ -67,6 +70,9 @@ public struct RecordingSelectionOptions: Sendable, Equatable {
         self.recordMicrophone = settings.recordMicrophone
         self.showCursor = settings.showCursor
         self.countdownEnabled = settings.countdownEnabled
+        self.showClickRipple = settings.showClickRipple
+        self.showKeystrokeHUD = settings.showKeystrokeHUD
+        self.showWebcamPiP = settings.showWebcamPiP
     }
 }
 
@@ -950,6 +956,27 @@ private struct RecordingGearPopoverView: View {
             Divider()
                 .background(Color.white.opacity(0.14))
 
+            Toggle("点击光圈", isOn: $state.options.showClickRipple)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.92))
+
+            Toggle("按键浮显（密码框自动静默）", isOn: $state.options.showKeystrokeHUD)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.92))
+
+            Toggle("摄像头画中画", isOn: $state.options.showWebcamPiP)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.92))
+
+            Divider()
+                .background(Color.white.opacity(0.14))
+
             Button(action: onToggleFullScreen) {
                 HStack(spacing: 6) {
                     Image(systemName: "rectangle.inset.filled")
@@ -969,7 +996,7 @@ private struct RecordingGearPopoverView: View {
             .buttonStyle(.plain)
         }
         .padding(12)
-        .frame(width: 204)
+        .frame(width: 236)
         .background(
             RecordingVisualEffectBackground()
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

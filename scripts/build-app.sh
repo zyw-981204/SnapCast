@@ -277,9 +277,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.0</string>
+    <string>2.2.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -290,6 +290,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>SnapCast 需要屏幕录制权限以进行区域截图、窗口吸附、离线文字识别（OCR）和高清录屏。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>SnapCast 需要麦克风权限以在 MP4 录屏时同步录入解说人声。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>SnapCast 仅在你主动开启「摄像头画中画」录屏时访问摄像头，数据全程留在本地。</string>
 </dict>
 </plist>
 PLIST

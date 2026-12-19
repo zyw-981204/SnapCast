@@ -204,6 +204,9 @@ public struct SnapCastSettings: Sendable, Equatable, Codable {
     public var showMagnifierOnHover: Bool
     public var autoCopyRecording: Bool
     public var soundEffectsEnabled: Bool
+    public var showClickRipple: Bool
+    public var showKeystrokeHUD: Bool
+    public var showWebcamPiP: Bool
 
     private enum CodingKeys: String, CodingKey {
         case saveDirectoryPath
@@ -219,6 +222,9 @@ public struct SnapCastSettings: Sendable, Equatable, Codable {
         case showMagnifierOnHover
         case autoCopyRecording
         case soundEffectsEnabled
+        case showClickRipple
+        case showKeystrokeHUD
+        case showWebcamPiP
     }
 
     public init(
@@ -234,7 +240,10 @@ public struct SnapCastSettings: Sendable, Equatable, Codable {
         recordingHotKey: HotKeyCombo = .defaultRecording,
         showMagnifierOnHover: Bool = false,
         autoCopyRecording: Bool = true,
-        soundEffectsEnabled: Bool = false
+        soundEffectsEnabled: Bool = false,
+        showClickRipple: Bool = false,
+        showKeystrokeHUD: Bool = false,
+        showWebcamPiP: Bool = false
     ) {
         self.saveDirectoryPath = saveDirectoryPath
         self.defaultRecordingFormat = defaultRecordingFormat
@@ -249,9 +258,12 @@ public struct SnapCastSettings: Sendable, Equatable, Codable {
         self.showMagnifierOnHover = showMagnifierOnHover
         self.autoCopyRecording = autoCopyRecording
         self.soundEffectsEnabled = soundEffectsEnabled
+        self.showClickRipple = showClickRipple
+        self.showKeystrokeHUD = showKeystrokeHUD
+        self.showWebcamPiP = showWebcamPiP
     }
 
-    /// Backward-compatible decoder so existing v1 UserDefaults JSON upgrades cleanly.
+    /// Backward-compatible decoder so existing v1/v2.0/v2.1 UserDefaults JSON upgrades cleanly.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.saveDirectoryPath = try container.decodeIfPresent(String.self, forKey: .saveDirectoryPath)
@@ -273,6 +285,9 @@ public struct SnapCastSettings: Sendable, Equatable, Codable {
         self.showMagnifierOnHover = try container.decodeIfPresent(Bool.self, forKey: .showMagnifierOnHover) ?? false
         self.autoCopyRecording = try container.decodeIfPresent(Bool.self, forKey: .autoCopyRecording) ?? true
         self.soundEffectsEnabled = try container.decodeIfPresent(Bool.self, forKey: .soundEffectsEnabled) ?? false
+        self.showClickRipple = try container.decodeIfPresent(Bool.self, forKey: .showClickRipple) ?? false
+        self.showKeystrokeHUD = try container.decodeIfPresent(Bool.self, forKey: .showKeystrokeHUD) ?? false
+        self.showWebcamPiP = try container.decodeIfPresent(Bool.self, forKey: .showWebcamPiP) ?? false
     }
 
     /// Loads persisted settings from `UserDefaults.standard`, returning defaults if absent or invalid.

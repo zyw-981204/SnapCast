@@ -13,6 +13,8 @@ public enum ScreenshotToolbarAction: Sendable {
     case switchToRecord
     case smartRedact
     case beautify
+    case scrollCapture
+    case pixelRuler
     case autoTrimTight
     case autoTrimPadded
     case saveAndCopyPath
@@ -653,7 +655,7 @@ public final class ScreenshotToolbarView: NSView {
     private var drawStyleWidth: CGFloat = 236
     private var privacyStyleWidth: CGFloat = 236
     private let magicMenuWidth: CGFloat = 224
-    private let magicMenuHeight: CGFloat = 210
+    private let magicMenuHeight: CGFloat = 270
 
     /// Current frame of the primary `38pt` glass toolbar pill in overlay coordinates.
     public var mainBarFrameInOverlay: CGRect {
@@ -998,7 +1000,7 @@ public final class ScreenshotToolbarView: NSView {
 
         magicButton = ToolbarIconButton(
             symbolName: "wand.and.stars",
-            tooltip: "智能工具 · 脱敏 (D) / 美化 (B) / 裁边 (T)",
+            tooltip: "智能工具 · 脱敏 (D) / 美化 (B) / 长截图 (L) / 测距 (R)",
             hoverTintAccent: SnapCastPalette.feishuBlueActiveIcon
         ) { [weak self] in
             guard let self else { return }
@@ -1192,6 +1194,32 @@ public final class ScreenshotToolbarView: NSView {
         cursorY += 30
 
         cursorY = addHorizontalDivider(to: magicMenuCapsule, atY: cursorY, width: magicMenuWidth)
+
+        let pixelRulerRow = QuickActionMenuRow(
+            symbolName: "ruler",
+            title: "像素测距",
+            shortcutLabel: "R",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.pixelRuler)
+        }
+        pixelRulerRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(pixelRulerRow)
+        cursorY += 30
+
+        let scrollCaptureRow = QuickActionMenuRow(
+            symbolName: "arrow.up.and.down.text.horizontal",
+            title: "滚动长截图",
+            shortcutLabel: "L",
+            width: magicMenuWidth
+        ) { [weak self] in
+            self?.dismissTransientPopovers()
+            self?.onAction?(.scrollCapture)
+        }
+        scrollCaptureRow.frame = CGRect(x: 0, y: cursorY, width: magicMenuWidth, height: 30)
+        magicMenuCapsule.addContentSubview(scrollCaptureRow)
+        cursorY += 30
 
         let beautifyRow = QuickActionMenuRow(
             symbolName: "sparkles.rectangle.stack",

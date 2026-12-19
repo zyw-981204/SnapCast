@@ -655,16 +655,16 @@ private struct PreferencesRootView: View {
     // MARK: - Tab 3: 截图与录屏
 
     private var captureTab: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 9) {
             // Screenshot option
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Toggle("悬停选区时始终显示放大镜", isOn: Binding(
                     get: { viewModel.settings.showMagnifierOnHover },
                     set: { val in viewModel.update { $0.showMagnifierOnHover = val } }
                 ))
                 .font(.system(size: 12.5))
                 Text("关闭后仅在拖拽、微调或按住 ⌥ 时显示，保持画面清爽")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .padding(.leading, 20)
             }
@@ -674,7 +674,7 @@ private struct PreferencesRootView: View {
             // Recording format & FPS
             HStack {
                 Text("默认录屏格式")
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                 Spacer()
                 Picker("", selection: Binding(
                     get: { viewModel.settings.defaultRecordingFormat },
@@ -685,12 +685,13 @@ private struct PreferencesRootView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 176)
+                .controlSize(.small)
+                .frame(width: 172)
             }
 
             HStack {
                 Text(viewModel.settings.defaultRecordingFormat == .mp4 ? "MP4 帧率" : "GIF 帧率")
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                 Spacer()
                 if viewModel.settings.defaultRecordingFormat == .mp4 {
                     Picker("", selection: Binding(
@@ -702,7 +703,8 @@ private struct PreferencesRootView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 176)
+                    .controlSize(.small)
+                    .frame(width: 172)
                 } else {
                     Picker("", selection: Binding(
                         get: { viewModel.settings.gifFPS },
@@ -714,14 +716,15 @@ private struct PreferencesRootView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 176)
+                    .controlSize(.small)
+                    .frame(width: 172)
                 }
             }
 
             Divider()
 
-            // Compact 2-column grid for the 4 recording toggles
-            VStack(alignment: .leading, spacing: 9) {
+            // Compact 2-column grid for recording & Screen Studio toggles
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Toggle("录制系统声音（MP4）", isOn: Binding(
                         get: { viewModel.settings.recordSystemAudio },
@@ -735,7 +738,6 @@ private struct PreferencesRootView: View {
                     ))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 12.5))
 
                 HStack {
                     Toggle("录制麦克风（MP4）", isOn: Binding(
@@ -765,13 +767,32 @@ private struct PreferencesRootView: View {
                     ))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 12.5))
+
+                HStack {
+                    Toggle("录屏点击光圈", isOn: Binding(
+                        get: { viewModel.settings.showClickRipple },
+                        set: { val in viewModel.update { $0.showClickRipple = val } }
+                    ))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Toggle("按键浮显（密码静默）", isOn: Binding(
+                        get: { viewModel.settings.showKeystrokeHUD },
+                        set: { val in viewModel.update { $0.showKeystrokeHUD = val } }
+                    ))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Toggle("摄像头画中画（按需请求摄像头权限）", isOn: Binding(
+                    get: { viewModel.settings.showWebcamPiP },
+                    set: { val in viewModel.update { $0.showWebcamPiP = val } }
+                ))
             }
+            .font(.system(size: 12))
 
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .padding(.vertical, 12)
     }
 }
 

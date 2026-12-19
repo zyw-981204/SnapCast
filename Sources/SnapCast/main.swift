@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CoreText
 import Foundation
@@ -308,6 +309,64 @@ private func runSmokeTests() async throws {
     }
     print("[PASS] CaptureHistoryStore (recorded 3 -> pruned to \(reloadedEntries.count), disk reload verified)")
 
+    // 11. ScrollStitcher (synthetic sticky header + scrolled body + duplicate rejection)
+    let stitchFrames = try makeSyntheticScrollFrames(width: 280, viewportHeight: 260, stickyHeaderHeight: 36, scrollSteps: [0, 110, 220])
+    let stitcher = ScrollStitcher(maxHeightPixels: 4000)
+    let step0 = stitcher.appendFrame(stitchFrames[0])
+    let dupStep = stitcher.appendFrame(stitchFrames[0])
+    let step1 = stitcher.appendFrame(stitchFrames[1])
+    let step2 = stitcher.appendFrame(stitchFrames[2])
+    guard !step0.isDuplicate,
+          dupStep.isDuplicate,
+          !step1.isDuplicate, step1.addedPixels > 60,
+          !step2.isDuplicate, step2.addedPixels > 60,
+          let stitched = stitcher.finalize(),
+          stitched.width == 280,
+          stitched.height >= 440,
+          stitched.height <= 540 else {
+        throw SmokeTestError.checkFailed("ScrollStitcher synthetic sticky-header stitch verification failed (step1=\(step1), step2=\(step2))")
+    }
+    print("[PASS] ScrollStitcher (sticky header stripped, duplicate rejected, stitched=\(stitched.width)x\(stitched.height))")
+
+    // 12. PixelRulerEngine (4-way edge raycast distance check)
+    guard let ruler = PixelRulerEngine.measure(
+        at: CGPoint(x: expectedCard.midX, y: expectedCard.midY),
+        in: boundaryMap
+    ), abs(ruler.horizontalSpan - expectedCard.width) <= 6,
+       abs(ruler.verticalSpan - expectedCard.height) <= 6 else {
+        throw SmokeTestError.checkFailed("PixelRulerEngine.measure did not match expected card dimensions")
+    }
+    print("[PASS] PixelRulerEngine (measured interior span=\(Int(ruler.horizontalSpan))x\(Int(ruler.verticalSpan))pt)")
+
+    // 13. QRCodeDetector + ColorHistoryStore
+    let qrPayload = "https://github.com/zyw-981204/SnapCast"
+    let qrImage = try makeSyntheticQRImage(payload: qrPayload, size: 240)
+    let qrResults = try await QRCodeDetector.detect(in: qrImage)
+    guard let firstQR = qrResults.first, firstQR.payload == qrPayload, firstQR.isURL else {
+        throw SmokeTestError.checkFailed("QRCodeDetector failed to decode synthetic QR; got \(qrResults)")
+    }
+    let colorSuiteName = "uno.zywcly.snapcast.smoke.colors.\(UUID().uuidString)"
+    guard let colorDefaults = UserDefaults(suiteName: colorSuiteName) else {
+        throw SmokeTestError.checkFailed("Failed to allocate isolated UserDefaults for ColorHistoryStore")
+    }
+    defer { colorDefaults.removePersistentDomain(forName: colorSuiteName) }
+    let colorStore = ColorHistoryStore(defaults: colorDefaults, key: "SmokeColors", maxEntries: 2)
+    let cBlue = RGBAColor(r: 0.2, g: 0.44, b: 1.0)
+    let cRed = RGBAColor(r: 0.96, g: 0.29, b: 0.27)
+    let cGreen = RGBAColor(r: 0.2, g: 0.78, b: 0.35)
+    colorStore.record(cBlue)
+    colorStore.record(cRed)
+    colorStore.record(cBlue) // dedup moves blue to front
+    colorStore.record(cGreen) // evicts red (maxEntries=2)
+    let loadedColors = colorStore.load()
+    guard loadedColors.count == 2,
+          loadedColors[0].hexString == cGreen.hexString,
+          loadedColors[1].hexString == cBlue.hexString,
+          ColorHistoryStore.rgbString(for: cBlue).hasPrefix("rgb(") else {
+        throw SmokeTestError.checkFailed("ColorHistoryStore dedup/cap verification failed: \(loadedColors)")
+    }
+    print("[PASS] QRCodeDetector & ColorHistoryStore (QR URL decoded, 2-cap color history verified)")
+
     print("[PASS] All SnapCast smoke tests succeeded.")
 }
 
@@ -341,6 +400,117 @@ private func makeSyntheticCardImage(size: CGSize, cardRect: CGRect) throws -> CG
         throw SmokeTestError.checkFailed("Failed to make synthetic card CGImage")
     }
     return image
+}
+
+private func makeSyntheticScrollFrames(
+    width: Int,
+    viewportHeight: Int,
+    stickyHeaderHeight: Int,
+    scrollSteps: [Int]
+) throws -> [CGImage] {
+    let bodyHeight = viewportHeight + (scrollSteps.max() ?? 0) + 80
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    // Build tall distinct striped body canvas (top-down row colors + unique bars).
+    guard let bodyCtx = CGContext(
+        data: nil,
+        width: width,
+        height: bodyHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw SmokeTestError.checkFailed("Failed to create synthetic scroll body CGContext")
+    }
+    bodyCtx.setFillColor(red: 0.96, green: 0.97, blue: 0.98, alpha: 1.0)
+    bodyCtx.fill(CGRect(x: 0, y: 0, width: width, height: bodyHeight))
+
+    let bandH = 22
+    let bandCount = bodyHeight / bandH
+    for idx in 0..<bandCount {
+        let y = idx * bandH
+        let r = CGFloat((idx * 53) % 210 + 30) / 255.0
+        let g = CGFloat((idx * 97 + 40) % 210 + 30) / 255.0
+        let b = CGFloat((idx * 139 + 80) % 210 + 30) / 255.0
+        bodyCtx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+        let barWidth = 90 + ((idx * 37) % (width - 130))
+        let barX = 16 + ((idx * 29) % 40)
+        bodyCtx.fill(CGRect(x: barX, y: y + 4, width: barWidth, height: bandH - 8))
+    }
+    guard let fullBody = bodyCtx.makeImage() else {
+        throw SmokeTestError.checkFailed("Failed to create synthetic scroll body CGImage")
+    }
+
+    var frames: [CGImage] = []
+    for offset in scrollSteps {
+        let cropRect = CGRect(x: 0, y: offset, width: width, height: viewportHeight)
+        guard let slice = fullBody.cropping(to: cropRect),
+              let frameCtx = CGContext(
+                data: nil,
+                width: width,
+                height: viewportHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw SmokeTestError.checkFailed("Failed to slice scroll frame at offset \(offset)")
+        }
+        frameCtx.draw(slice, in: CGRect(x: 0, y: 0, width: width, height: viewportHeight))
+
+        // Overlay identical sticky top header in top-left coordinates (highest Y in CGContext).
+        let headerY = viewportHeight - stickyHeaderHeight
+        frameCtx.setFillColor(red: 0.12, green: 0.15, blue: 0.24, alpha: 1.0)
+        frameCtx.fill(CGRect(x: 0, y: headerY, width: width, height: stickyHeaderHeight))
+        frameCtx.setFillColor(red: 0.20, green: 0.44, blue: 1.0, alpha: 1.0)
+        frameCtx.fill(CGRect(x: 16, y: headerY + 10, width: 88, height: 14))
+
+        guard let frameImg = frameCtx.makeImage() else {
+            throw SmokeTestError.checkFailed("Failed to render scroll frame at offset \(offset)")
+        }
+        frames.append(frameImg)
+    }
+    return frames
+}
+
+private func makeSyntheticQRImage(payload: String, size: Int) throws -> CGImage {
+    guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
+        throw SmokeTestError.checkFailed("CIQRCodeGenerator unavailable")
+    }
+    filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let output = filter.outputImage else {
+        throw SmokeTestError.checkFailed("CIQRCodeGenerator produced nil output")
+    }
+
+    let ciContext = CIContext(options: nil)
+    guard let rawQR = ciContext.createCGImage(output, from: output.extent) else {
+        throw SmokeTestError.checkFailed("Failed to materialize QR CGImage")
+    }
+
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: size,
+        height: size,
+        bitsPerComponent: 8,
+        bytesPerRow: size * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw SmokeTestError.checkFailed("Failed to create QR canvas CGContext")
+    }
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+    ctx.interpolationQuality = .none
+    let quietInset: CGFloat = 24
+    ctx.draw(rawQR, in: CGRect(x: quietInset, y: quietInset, width: CGFloat(size) - quietInset * 2, height: CGFloat(size) - quietInset * 2))
+
+    guard let finalQR = ctx.makeImage() else {
+        throw SmokeTestError.checkFailed("Failed to finalize synthetic QR CGImage")
+    }
+    return finalQR
 }
 
 private func makeSolidImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {

@@ -25,6 +25,9 @@ struct AppSettingsTests {
         #expect(!initial.showMagnifierOnHover)
         #expect(initial.autoCopyRecording)
         #expect(!initial.soundEffectsEnabled)
+        #expect(!initial.showClickRipple)
+        #expect(!initial.showKeystrokeHUD)
+        #expect(!initial.showWebcamPiP)
         #expect(initial.saveDirectoryPath.hasSuffix("Pictures/SnapCast"))
 
         var modified = initial
@@ -40,6 +43,9 @@ struct AppSettingsTests {
         modified.showMagnifierOnHover = true
         modified.autoCopyRecording = false
         modified.soundEffectsEnabled = true
+        modified.showClickRipple = true
+        modified.showKeystrokeHUD = true
+        modified.showWebcamPiP = true
         modified.saveDirectoryPath = "/tmp/SnapCastCustom"
         modified.save(to: defaults)
 
@@ -73,12 +79,15 @@ struct AppSettingsTests {
         #expect(!decoded.showCursor)
         #expect(decoded.countdownEnabled)
 
-        // New v2.0 fields gracefully receive defaults.
+        // New v2.0 + v2.2 fields gracefully receive defaults.
         #expect(decoded.screenshotHotKey == .defaultScreenshot)
         #expect(decoded.recordingHotKey == .defaultRecording)
         #expect(!decoded.showMagnifierOnHover)
         #expect(decoded.autoCopyRecording)
         #expect(!decoded.soundEffectsEnabled)
+        #expect(!decoded.showClickRipple)
+        #expect(!decoded.showKeystrokeHUD)
+        #expect(!decoded.showWebcamPiP)
     }
 
     @Test("HotKeyCombo presets, Cocoa conversion, and Codable round-trip")

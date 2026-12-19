@@ -73,8 +73,12 @@ public final class RecordingSessionCoordinator {
 
     private var borderPanel: RecordingBorderPanel?
     private var controlBarPanel: RecordingControlBarPanel?
+    private var clickRippleController: ClickRippleOverlayController?
+    private var keystrokeHUDController: KeystrokeHUDController?
+    private var webcamPiPController: WebcamPiPWindowController?
     private var activeEngine: ActiveEngine?
     private var activeRecordingScreen: NSScreen?
+    private var startCaptureTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var isStopping: Bool = false
 
@@ -83,7 +87,7 @@ public final class RecordingSessionCoordinator {
     }
 
     public var isInSelectionOrCountdown: Bool {
-        !selectionPanels.isEmpty || countdownTask != nil
+        !selectionPanels.isEmpty || countdownTask != nil || startCaptureTask != nil
     }
 
     public init(
@@ -174,9 +178,20 @@ public final class RecordingSessionCoordinator {
     public func cancelSession() {
         dismissSelectionPanels()
         cancelCountdown()
+        if let pending = startCaptureTask {
+            pending.cancel()
+            startCaptureTask = nil
+            teardownActiveRecordingUI()
+            activeRecordingScreen = nil
+            onRecordingStateChanged(false)
+        }
     }
 
     public func stopActiveRecording() {
+        if activeEngine == nil, startCaptureTask != nil {
+            cancelSession()
+            return
+        }
         guard let engine = activeEngine, !isStopping else { return }
         isStopping = true
         controlBarPanel?.setStopping(true)
@@ -263,6 +278,11 @@ public final class RecordingSessionCoordinator {
     }
 
     public func discardActiveRecording() {
+        if activeEngine == nil, startCaptureTask != nil {
+            cancelSession()
+            onShowToast("已放弃本次录制", .info)
+            return
+        }
         guard let engine = activeEngine, !isStopping else { return }
         isStopping = true
         controlBarPanel?.setStopping(true)
@@ -298,6 +318,9 @@ public final class RecordingSessionCoordinator {
         updated.recordMicrophone = options.recordMicrophone
         updated.showCursor = options.showCursor
         updated.countdownEnabled = options.countdownEnabled
+        updated.showClickRipple = options.showClickRipple
+        updated.showKeystrokeHUD = options.showKeystrokeHUD
+        updated.showWebcamPiP = options.showWebcamPiP
         updated.save()
         settingsUpdater(updated)
 
@@ -397,8 +420,48 @@ public final class RecordingSessionCoordinator {
         let screenFrame = screen.frame
         let backingScale = screen.backingScaleFactor
 
-        Task { @MainActor [weak self] in
+        startCaptureTask?.cancel()
+        startCaptureTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.startCaptureTask = nil }
+
+            // Start opt-in Mini Screen Studio overlays (intentionally NOT added to excludedIDs
+            // so ScreenCaptureKit natively composites them into the recording).
+            if options.showWebcamPiP {
+                let webcam = WebcamPiPWindowController()
+                self.webcamPiPController = webcam
+                let started = await webcam.start(insideRectAppKit: globalRect, on: screen)
+                if Task.isCancelled {
+                    self.teardownActiveRecordingUI()
+                    self.activeRecordingScreen = nil
+                    return
+                }
+                if !started {
+                    webcam.stop()
+                    if self.webcamPiPController === webcam {
+                        self.webcamPiPController = nil
+                    }
+                    self.onShowToast("未检测到摄像头或未授权，已继续录屏", .info)
+                }
+            }
+
+            guard !Task.isCancelled else {
+                self.teardownActiveRecordingUI()
+                self.activeRecordingScreen = nil
+                return
+            }
+
+            if options.showClickRipple {
+                let ripple = ClickRippleOverlayController()
+                ripple.start(on: screen)
+                self.clickRippleController = ripple
+            }
+
+            if options.showKeystrokeHUD {
+                let hud = KeystrokeHUDController()
+                hud.start(anchorRectAppKit: globalRect, on: screen)
+                self.keystrokeHUDController = hud
+            }
 
             do {
                 switch options.format {
@@ -422,6 +485,12 @@ public final class RecordingSessionCoordinator {
                         }
                     }
                     try await recorder.start()
+                    if Task.isCancelled {
+                        await recorder.discard()
+                        self.teardownActiveRecordingUI()
+                        self.activeRecordingScreen = nil
+                        return
+                    }
                     self.activeEngine = .mp4(recorder)
 
                 case .gif:
@@ -443,6 +512,12 @@ public final class RecordingSessionCoordinator {
                         }
                     }
                     try await recorder.start()
+                    if Task.isCancelled {
+                        await recorder.discard()
+                        self.teardownActiveRecordingUI()
+                        self.activeRecordingScreen = nil
+                        return
+                    }
                     self.activeEngine = .gif(recorder)
                 }
 
@@ -453,7 +528,9 @@ public final class RecordingSessionCoordinator {
                 self.activeEngine = nil
                 self.activeRecordingScreen = nil
                 self.onRecordingStateChanged(false)
-                self.onShowToast("启动录屏失败：\(error.localizedDescription)", .error)
+                if !Task.isCancelled {
+                    self.onShowToast("启动录屏失败：\(error.localizedDescription)", .error)
+                }
             }
         }
     }
@@ -498,6 +575,12 @@ public final class RecordingSessionCoordinator {
 
     private func teardownActiveRecordingUI() {
         stopElapsedTimer()
+        clickRippleController?.stop()
+        clickRippleController = nil
+        keystrokeHUDController?.stop()
+        keystrokeHUDController = nil
+        webcamPiPController?.stop()
+        webcamPiPController = nil
         borderPanel?.orderOut(nil)
         borderPanel = nil
         controlBarPanel?.orderOut(nil)

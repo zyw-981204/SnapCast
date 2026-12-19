@@ -344,6 +344,24 @@ public struct VisualBoundaryMap: Sendable {
         return (verticalX: pickedX, horizontalY: pickedY)
     }
 
+    // MARK: - Internal Accessors for PixelRulerEngine
+
+    @inline(__always)
+    internal func horizontalEdgeMagnitude(x: Int, y: Int) -> UInt8 {
+        edgeX[y * width + x]
+    }
+
+    @inline(__always)
+    internal func verticalEdgeMagnitude(x: Int, y: Int) -> UInt8 {
+        edgeY[y * width + x]
+    }
+
+    @inline(__always)
+    internal func rawColorChannels(x: Int, y: Int) -> (Int, Int, Int) {
+        let idx = (y * width + x) * 4
+        return (Int(pixels[idx]), Int(pixels[idx + 1]), Int(pixels[idx + 2]))
+    }
+
     // MARK: - Raycasting & Edge Support Helpers
 
     private struct StructuralWall {

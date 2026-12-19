@@ -43,10 +43,7 @@ public final class MagnifierView: NSView {
     }
 
     public var currentRGBString: String {
-        let r = Int((sampledColor.r * 255).rounded())
-        let g = Int((sampledColor.g * 255).rounded())
-        let b = Int((sampledColor.b * 255).rounded())
-        return "rgb(\(r), \(g), \(b))"
+        ColorHistoryStore.rgbString(for: sampledColor)
     }
 
     public var currentFormattedColorString: String {

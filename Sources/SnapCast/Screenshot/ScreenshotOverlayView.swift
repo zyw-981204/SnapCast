@@ -37,6 +37,7 @@ public protocol ScreenshotOverlayViewDelegate: AnyObject {
     func overlayView(_ view: ScreenshotOverlayView, didRequestPin selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestOCR selectionRect: CGRect, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestSwitchToRecord selectionRect: CGRect)
+    func overlayView(_ view: ScreenshotOverlayView, didRequestScrollCapture selectionRect: CGRect)
     func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedCopy image: CGImage, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedSave image: CGImage, annotations: [AnnotationItem])
     func overlayView(_ view: ScreenshotOverlayView, didRequestBeautifiedPin image: CGImage, selectionRect: CGRect, annotations: [AnnotationItem])
@@ -266,6 +267,146 @@ private final class PrivacyPillButton: NSView {
     }
 }
 
+/// Unobtrusive `30pt` dark-aqua `.hudWindow` pill shown beside the selection ONLY when a QR code
+/// is detected asynchronously inside the cropped region (`二维码 · 复制内容`, plus `打开链接` if URL).
+@MainActor
+private final class QRDecodePillView: NSView {
+    var onCopyPayload: ((String) -> Void)?
+    var onOpenURL: ((URL) -> Void)?
+
+    private let capsule = GlassCapsuleView(cornerRadius: 8)
+    private let qrIconView = NSImageView()
+    private let copyButton = PrivacyPillButton(title: "复制内容", isPrimary: false, width: 64)
+    private let dividerView = NSView()
+    private let openURLButton = PrivacyPillButton(title: "打开链接", isPrimary: false, width: 64)
+
+    private var currentResult: QRDetectionResult?
+    private let pillHeight: CGFloat = 30
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        autoresizingMask = [.width, .height]
+
+        qrIconView.image = SnapCastPalette.tintedSymbol(
+            "qrcode",
+            pointSize: 12.5,
+            weight: .semibold,
+            color: SnapCastPalette.feishuBlueActiveIcon
+        )
+        qrIconView.frame = CGRect(x: 9, y: (pillHeight - 15) / 2, width: 15, height: 15)
+        capsule.addContentSubview(qrIconView)
+
+        copyButton.onClick = { [weak self] in
+            guard let payload = self?.currentResult?.payload else { return }
+            self?.onCopyPayload?(payload)
+        }
+        capsule.addContentSubview(copyButton)
+
+        dividerView.wantsLayer = true
+        dividerView.layer?.backgroundColor = SnapCastPalette.dividerColor.cgColor
+        capsule.addContentSubview(dividerView)
+
+        openURLButton.onClick = { [weak self] in
+            guard let payload = self?.currentResult?.payload,
+                  let comps = URLComponents(string: payload.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = comps.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let url = comps.url
+            else {
+                return
+            }
+            self?.onOpenURL?(url)
+        }
+        capsule.addContentSubview(openURLButton)
+
+        addSubview(capsule)
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, capsule.frame.contains(point) else { return nil }
+        let local = capsule.convert(point, from: self)
+        return capsule.hitTest(local) ?? capsule
+    }
+
+    func containsInteractivePoint(_ pointInOverlay: CGPoint) -> Bool {
+        guard !isHidden else { return false }
+        let local = convert(pointInOverlay, from: superview)
+        return capsule.frame.contains(local)
+    }
+
+    func show(result: QRDetectionResult, around selectionRect: CGRect, avoidRect: CGRect, in containerBounds: CGRect) {
+        currentResult = result
+        frame = containerBounds
+
+        let showURL = result.isURL && hasSafeWebURL(result.payload)
+        var cursorX: CGFloat = 29
+        copyButton.frame = CGRect(x: cursorX, y: (pillHeight - 22) / 2, width: 64, height: 22)
+        cursorX += 64
+
+        if showURL {
+            dividerView.isHidden = false
+            openURLButton.isHidden = false
+            dividerView.frame = CGRect(x: cursorX + 4, y: (pillHeight - 14) / 2, width: 1, height: 14)
+            cursorX += 9
+            openURLButton.frame = CGRect(x: cursorX, y: (pillHeight - 22) / 2, width: 64, height: 22)
+            cursorX += 64
+        } else {
+            dividerView.isHidden = true
+            openURLButton.isHidden = true
+        }
+
+        let totalW = cursorX + 6
+        let margin: CGFloat = 8
+
+        // Anchor neatly above top-right of selection (mirroring the `W × H` pill at top-left).
+        var x = selectionRect.maxX - totalW
+        var y = selectionRect.maxY + 6
+        if y + pillHeight > containerBounds.maxY - margin {
+            y = max(containerBounds.minY + margin, selectionRect.maxY - pillHeight - 6)
+            x = selectionRect.maxX - totalW - 6
+        }
+        x = min(max(x, containerBounds.minX + margin), containerBounds.maxX - totalW - margin)
+
+        var candidate = CGRect(x: x.rounded(), y: y.rounded(), width: totalW.rounded(), height: pillHeight)
+        if !avoidRect.isEmpty && candidate.insetBy(dx: -4, dy: -2).intersects(avoidRect) {
+            let shiftedX = avoidRect.maxX + 8
+            if shiftedX + totalW <= containerBounds.maxX - margin {
+                candidate.origin.x = shiftedX.rounded()
+            } else {
+                candidate.origin.y = max(containerBounds.minY + margin, avoidRect.minY - pillHeight - 6).rounded()
+            }
+        }
+
+        capsule.frame = candidate
+        isHidden = false
+    }
+
+    func hide() {
+        currentResult = nil
+        isHidden = true
+    }
+
+    private func hasSafeWebURL(_ raw: String) -> Bool {
+        guard let comps = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else {
+            return false
+        }
+        return comps.url != nil
+    }
+}
+
 /// Interactive full-screen canvas for Feishu-grade minimalist screenshot capture,
 /// 3-tier smart boundary snapping, hierarchy cycling (`Tab` / Scroll), magnetic alignment guides,
 /// auto-trim (`T`), smart privacy redact (`D`), instant beautify (`B`), dev path export (`⇧Enter`),
@@ -362,6 +503,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private var pendingPrivacyHits: [PrivacyHit] = []
     private var hoveredPrivacyHitID: UUID?
 
+    // Wave 3: Instant Pixel Ruler (`R`) & Auto QR Decode Pill state
+    private var isRulerModeActive: Bool = false
+    private var currentRulerMeasurement: PixelRulerMeasurement?
+    private var qrDetectTask: Task<Void, Never>?
+    private var detectedQRResult: QRDetectionResult?
+
     // Double-click safeguard for single-click stepNumber tool
     private var lastStepClickTime: CFAbsoluteTime = 0
     private var lastStepClickPoint: CGPoint = .zero
@@ -377,6 +524,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     private let toolbarView: ScreenshotToolbarView
     private let privacyReviewBar: PrivacyReviewBarView
     private let beautifyPopover: BeautifyPopoverView
+    private let qrPillView: QRDecodePillView
     private var activeTextField: NSTextField?
     private var activeTextOriginInSelection: CGPoint?
     private var trackingAreaRef: NSTrackingArea?
@@ -409,6 +557,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
         self.privacyReviewBar = PrivacyReviewBarView(frame: viewBounds)
         self.beautifyPopover = BeautifyPopoverView(frame: viewBounds)
+        self.qrPillView = QRDecodePillView(frame: viewBounds)
         super.init(frame: viewBounds)
 
         commonSetup()
@@ -436,6 +585,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         self.toolbarView = ScreenshotToolbarView(frame: viewBounds)
         self.privacyReviewBar = PrivacyReviewBarView(frame: viewBounds)
         self.beautifyPopover = BeautifyPopoverView(frame: viewBounds)
+        self.qrPillView = QRDecodePillView(frame: viewBounds)
         super.init(frame: viewBounds)
 
         commonSetup()
@@ -446,6 +596,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         self.mode = .selected
         syncToolbarState()
         showAndPositionToolbar(animated: true)
+        scheduleAutoQRScan()
     }
 
     private func commonSetup() {
@@ -454,8 +605,21 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             addSubview(magnifierView)
         }
         addSubview(toolbarView)
+        addSubview(qrPillView)
         addSubview(privacyReviewBar)
         addSubview(beautifyPopover)
+
+        qrPillView.onCopyPayload = { [weak self] payload in
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(payload, forType: .string)
+            self?.flashTransientStatus("已复制二维码内容", durationMs: 1200)
+        }
+        qrPillView.onOpenURL = { [weak self] url in
+            guard let self else { return }
+            NSWorkspace.shared.open(url)
+            self.delegate?.overlayViewDidRequestCancel(self)
+        }
 
         toolbarView.onAction = { [weak self] action in
             self?.handleToolbarAction(action)
@@ -535,6 +699,12 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         privacyScanTask?.cancel()
         privacyScanTask = nil
         isScanningPrivacy = false
+        qrDetectTask?.cancel()
+        qrDetectTask = nil
+        detectedQRResult = nil
+        qrPillView.hide()
+        isRulerModeActive = false
+        currentRulerMeasurement = nil
         transientStatusClearTask?.cancel()
         transientStatusClearTask = nil
         beautifyPopover.dismiss()
@@ -562,8 +732,11 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             activeSnapGuides = []
             magnifierView?.isHidden = true
             toolbarView.isHidden = true
+            qrPillView.hide()
             privacyReviewBar.isHidden = true
             beautifyPopover.dismiss()
+            isRulerModeActive = false
+            currentRulerMeasurement = nil
             needsDisplay = true
         }
     }
@@ -587,6 +760,10 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     /// 3) Confirmed selection -> clear back to idle hover (or exit cleanly in single-image re-annotate mode)
     /// 4) Idle hover -> cancel session cleanly
     public func handleEscapeKey() {
+        if isRulerModeActive {
+            exitRulerMode()
+            return
+        }
         if activeTextField != nil {
             cancelActiveTextField()
             return
@@ -713,6 +890,15 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        // Instant Pixel Ruler (`R`) live 4-way edge measurement
+        if isRulerModeActive {
+            window?.makeKey()
+            window?.makeFirstResponder(self)
+            updateRulerMeasurement(at: localPoint)
+            NSCursor.crosshair.set()
+            return
+        }
+
         // Handle cursor while Beautify popover is open
         if !beautifyPopover.isHidden {
             NSCursor.arrow.set()
@@ -777,6 +963,11 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         let localPoint = convert(event.locationInWindow, from: nil)
         currentMouseLocal = localPoint
 
+        if isRulerModeActive {
+            exitRulerMode()
+            return
+        }
+
         if activeTextField != nil {
             commitActiveTextFieldIfNeeded()
             window?.makeFirstResponder(self)
@@ -819,6 +1010,13 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         currentMouseLocal = localPoint
         syncModifiers(from: event)
 
+        // 0. Instant Pixel Ruler (`R`): click copies measured `W × H` gap to clipboard!
+        if isRulerModeActive {
+            updateRulerMeasurement(at: localPoint)
+            copyCurrentRulerMeasurement()
+            return
+        }
+
         // 1. Beautify popover active: let it handle inside clicks; clicking outside closes it cleanly.
         if !beautifyPopover.isHidden {
             if beautifyPopover.containsInteractivePoint(localPoint) {
@@ -845,8 +1043,8 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 3. Ignore clicks on visible toolbar or detached popover capsules.
-        if toolbarView.containsInteractivePoint(localPoint) {
+        // 3. Ignore clicks on visible toolbar, QR pill, or detached popover capsules.
+        if toolbarView.containsInteractivePoint(localPoint) || qrPillView.containsInteractivePoint(localPoint) {
             return
         }
 
@@ -887,6 +1085,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                 mode = .resizingSelection(handle: handle, startMouse: localPoint, initialRect: selectionRect)
                 activeSnapGuides = []
                 toolbarView.isHidden = true
+                clearAutoQRState()
                 showPrecisionMagnifier(at: localPoint)
                 needsDisplay = true
                 return
@@ -936,6 +1135,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                     mode = .movingSelection(startMouse: localPoint, initialRect: selectionRect)
                     activeSnapGuides = []
                     toolbarView.isHidden = true
+                    clearAutoQRState()
                     NSCursor.closedHand.set()
                     needsDisplay = true
                 } else {
@@ -1123,6 +1323,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             mode = .selected
             invalidateRenderCache()
             showAndPositionToolbar(animated: false)
+            scheduleAutoQRScan()
             NSCursor.openHand.set()
             needsDisplay = true
 
@@ -1143,6 +1344,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
             }
             invalidateRenderCache()
             showAndPositionToolbar(animated: false)
+            scheduleAutoQRScan()
             updateCursorForSelectedMode(at: localPoint)
             needsDisplay = true
 
@@ -1193,6 +1395,20 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         // Progressive Esc
         if keyCode == 53 {
             handleEscapeKey()
+            return
+        }
+
+        // Ruler mode toggle (`R` exits cleanly; `Enter` copies current measurement)
+        if isRulerModeActive {
+            let hasPrimaryMod = !flags.intersection([.command, .control, .option]).isEmpty
+            if !hasPrimaryMod && chars == "r" {
+                exitRulerMode()
+                return
+            }
+            if keyCode == 36 || keyCode == 76 {
+                copyCurrentRulerMeasurement()
+                return
+            }
             return
         }
 
@@ -1302,6 +1518,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                     triggerBeautifyPopover()
                 }
                 return
+            case "r":
+                if !isReannotateMode {
+                    togglePixelRulerMode()
+                }
+                return
+            case "l":
+                if !isReannotateMode, hasActiveSelectionOrHover() {
+                    triggerScrollCapture()
+                }
+                return
             case "c":
                 copyColorUnderCursor()
                 return
@@ -1378,6 +1604,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
                     self.selectedAnnotationID = nil
                     self.syncToolbarState()
                     self.toolbarView.isHidden = true
+                    self.qrPillView.hide()
                     self.updatePrivacyReviewBar()
                     self.needsDisplay = true
                 }
@@ -1411,6 +1638,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         hoveredPrivacyHitID = nil
         privacyReviewBar.isHidden = true
         showAndPositionToolbar(animated: false)
+        if let qr = detectedQRResult {
+            qrPillView.show(result: qr, around: selectionRect, avoidRect: lastDimensionBadgeRect, in: bounds)
+        }
 
         if !items.isEmpty {
             document.addBatch(items)
@@ -1427,6 +1657,9 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         hoveredPrivacyHitID = nil
         privacyReviewBar.isHidden = true
         showAndPositionToolbar(animated: false)
+        if let qr = detectedQRResult {
+            qrPillView.show(result: qr, around: selectionRect, avoidRect: lastDimensionBadgeRect, in: bounds)
+        }
         needsDisplay = true
     }
 
@@ -1678,6 +1911,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         case .beautify:
             triggerBeautifyPopover()
 
+        case .scrollCapture:
+            if !isReannotateMode {
+                triggerScrollCapture()
+            }
+
+        case .pixelRuler:
+            if !isReannotateMode {
+                togglePixelRulerMode()
+            }
+
         case .autoTrimTight:
             if !isReannotateMode {
                 performAutoTrim(mode: .tight)
@@ -1767,20 +2010,136 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
 
         let formatted: String
         if magnifierView?.showRGBFormat == true {
-            let r = Int((color.r * 255).rounded())
-            let g = Int((color.g * 255).rounded())
-            let b = Int((color.b * 255).rounded())
-            formatted = "rgb(\(r), \(g), \(b))"
+            formatted = ColorHistoryStore.rgbString(for: color)
         } else {
             formatted = color.hexString
         }
 
+        ColorHistoryStore.shared.record(color)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(formatted, forType: .string)
         magnifierView?.flashCopiedFeedback(formatted)
         flashTransientStatus("已复制 \(formatted)", durationMs: 1000)
         delegate?.overlayView(self, didCopyColorHex: formatted)
+    }
+
+    // MARK: - Wave 3: Instant Pixel Ruler (`R`), Auto QR Decode Pill & Scroll Capture (`L`)
+
+    private func togglePixelRulerMode() {
+        if isRulerModeActive {
+            exitRulerMode()
+            return
+        }
+        guard !isReannotateMode, boundaryEngine != nil else { return }
+        commitActiveTextFieldIfNeeded()
+        beautifyPopover.dismiss()
+        _ = toolbarView.dismissTransientPopovers()
+        if !pendingPrivacyHits.isEmpty {
+            cancelPendingPrivacyReview()
+        }
+
+        isRulerModeActive = true
+        toolbarView.isHidden = true
+        qrPillView.hide()
+        magnifierView?.isHidden = true
+
+        let localMouse = currentMouseLocal ?? {
+            let pt = NSEvent.mouseLocation
+            return CGPoint(x: pt.x - targetScreen.frame.origin.x, y: pt.y - targetScreen.frame.origin.y)
+        }()
+        if bounds.contains(localMouse) {
+            updateRulerMeasurement(at: localMouse)
+        }
+        NSCursor.crosshair.set()
+        needsDisplay = true
+    }
+
+    private func exitRulerMode() {
+        guard isRulerModeActive else { return }
+        isRulerModeActive = false
+        currentRulerMeasurement = nil
+        if isSelectionActive() {
+            showAndPositionToolbar(animated: false)
+            if let qr = detectedQRResult {
+                qrPillView.show(result: qr, around: selectionRect, avoidRect: lastDimensionBadgeRect, in: bounds)
+            }
+            if let mouse = currentMouseLocal {
+                updateCursorForSelectedMode(at: mouse)
+            }
+        } else {
+            NSCursor.crosshair.set()
+        }
+        needsDisplay = true
+    }
+
+    private func updateRulerMeasurement(at localPoint: CGPoint) {
+        currentRulerMeasurement = boundaryEngine?.measureRuler(at: localPoint)
+        needsDisplay = true
+    }
+
+    private func copyCurrentRulerMeasurement() {
+        guard let m = currentRulerMeasurement else { return }
+        let w = Int(m.horizontalSpan.rounded())
+        let h = Int(m.verticalSpan.rounded())
+        let text = "\(w) × \(h)"
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        flashTransientStatus("已复制间距 \(text)", durationMs: 1100)
+    }
+
+    private func triggerScrollCapture() {
+        commitActiveTextFieldIfNeeded()
+        let rect = effectiveSelectionRect()
+        guard rect.width >= 16, rect.height >= 16 else { return }
+        delegate?.overlayView(self, didRequestScrollCapture: rect)
+    }
+
+    private func clearAutoQRState() {
+        qrDetectTask?.cancel()
+        qrDetectTask = nil
+        detectedQRResult = nil
+        qrPillView.hide()
+    }
+
+    private func scheduleAutoQRScan() {
+        clearAutoQRState()
+        guard isSelectionActive(),
+              selectionRect.width >= 24,
+              selectionRect.height >= 24,
+              let snapshot = makeExportSnapshot(selectionRect: selectionRect, annotations: []),
+              let cropImage = snapshot.render()
+        else {
+            return
+        }
+
+        let capturedSelection = selectionRect
+        qrDetectTask = Task { @MainActor [weak self] in
+            guard let results = try? await QRCodeDetector.detect(in: cropImage),
+                  let first = results.first,
+                  !Task.isCancelled,
+                  let self,
+                  self.isSelectionActive(),
+                  self.selectionRect == capturedSelection,
+                  !self.isRulerModeActive
+            else {
+                return
+            }
+            self.detectedQRResult = first
+            let avoidBadge = CompactPillBadge.layoutRect(
+                primary: "\(Int((capturedSelection.width * self.backingScaleFactor).rounded())) × \(Int((capturedSelection.height * self.backingScaleFactor).rounded()))",
+                secondary: self.transientStatusBadge,
+                around: capturedSelection,
+                in: self.bounds
+            )
+            self.qrPillView.show(
+                result: first,
+                around: capturedSelection,
+                avoidRect: avoidBadge,
+                in: self.bounds
+            )
+        }
     }
 
     private func performAutoTrim(mode trimMode: AutoTrimMode) {
@@ -1817,6 +2176,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         selectionRect = clamped
         invalidateRenderCache()
         showAndPositionToolbar(animated: false)
+        scheduleAutoQRScan()
         switch trimMode {
         case .tight:
             flashTransientStatus("已裁白边", durationMs: 1100)
@@ -1854,6 +2214,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
         invalidateRenderCache()
         showAndPositionToolbar(animated: false)
+        scheduleAutoQRScan()
         needsDisplay = true
     }
 
@@ -1912,6 +2273,16 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
+
+        // 0. Shottr-style Instant Pixel Ruler (`R`) overlay on clean frozen display.
+        if isRulerModeActive, let capture {
+            ctx.interpolationQuality = .none
+            ctx.draw(capture.image, in: bounds)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.12).cgColor)
+            ctx.fill(bounds)
+            drawPixelRulerOverlay(in: ctx)
+            return
+        }
 
         let activeRect = currentHighlightRect()
 
@@ -2118,6 +2489,133 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         }
         ctx.strokePath()
         ctx.restoreGState()
+    }
+
+    private func drawPixelRulerOverlay(in ctx: CGContext) {
+        // Subtle top-center mode hint pill
+        let hintText = transientStatusBadge ?? "像素测距 · 点击复制尺寸 · R / Esc 退出"
+        drawRulerPill(
+            text: hintText,
+            centeredAt: CGPoint(x: bounds.midX, y: bounds.maxY - 26),
+            fill: SnapCastPalette.badgeSurface,
+            in: ctx
+        )
+
+        guard let m = currentRulerMeasurement else { return }
+
+        let roseRed = NSColor(srgbRed: 1.0, green: 0.176, blue: 0.333, alpha: 0.95)
+        let blue = SnapCastPalette.feishuBlue
+        let capHalf: CGFloat = 4.5
+
+        ctx.saveGState()
+
+        // Horizontal measurement ray (leftHit <-> rightHit)
+        ctx.setStrokeColor(roseRed.cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.move(to: m.leftHit)
+        ctx.addLine(to: m.rightHit)
+        // Perpendicular end caps
+        ctx.move(to: CGPoint(x: m.leftHit.x, y: m.leftHit.y - capHalf))
+        ctx.addLine(to: CGPoint(x: m.leftHit.x, y: m.leftHit.y + capHalf))
+        ctx.move(to: CGPoint(x: m.rightHit.x, y: m.rightHit.y - capHalf))
+        ctx.addLine(to: CGPoint(x: m.rightHit.x, y: m.rightHit.y + capHalf))
+        ctx.strokePath()
+
+        // Vertical measurement ray (bottomHit <-> topHit)
+        ctx.setStrokeColor(blue.cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.move(to: m.bottomHit)
+        ctx.addLine(to: m.topHit)
+        ctx.move(to: CGPoint(x: m.bottomHit.x - capHalf, y: m.bottomHit.y))
+        ctx.addLine(to: CGPoint(x: m.bottomHit.x + capHalf, y: m.bottomHit.y))
+        ctx.move(to: CGPoint(x: m.topHit.x - capHalf, y: m.topHit.y))
+        ctx.addLine(to: CGPoint(x: m.topHit.x + capHalf, y: m.topHit.y))
+        ctx.strokePath()
+
+        // Center origin dot
+        let dotRect = CGRect(x: m.origin.x - 2.5, y: m.origin.y - 2.5, width: 5, height: 5)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fillEllipse(in: dotRect)
+        ctx.setStrokeColor(roseRed.cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokeEllipse(in: dotRect)
+
+        ctx.restoreGState()
+
+        // Individual directional distance pills (shown when segment >= 26pt so labels stay clean)
+        if m.leftDistance >= 26 {
+            drawRulerPill(
+                text: "\(Int(m.leftDistance.rounded()))",
+                centeredAt: CGPoint(x: (m.leftHit.x + m.origin.x) / 2, y: m.origin.y + 13),
+                fill: roseRed.withAlphaComponent(0.92),
+                in: ctx
+            )
+        }
+        if m.rightDistance >= 26 {
+            drawRulerPill(
+                text: "\(Int(m.rightDistance.rounded()))",
+                centeredAt: CGPoint(x: (m.rightHit.x + m.origin.x) / 2, y: m.origin.y + 13),
+                fill: roseRed.withAlphaComponent(0.92),
+                in: ctx
+            )
+        }
+        if m.topDistance >= 26 {
+            drawRulerPill(
+                text: "\(Int(m.topDistance.rounded()))",
+                centeredAt: CGPoint(x: m.origin.x + 22, y: (m.topHit.y + m.origin.y) / 2),
+                fill: blue.withAlphaComponent(0.92),
+                in: ctx
+            )
+        }
+        if m.bottomDistance >= 26 {
+            drawRulerPill(
+                text: "\(Int(m.bottomDistance.rounded()))",
+                centeredAt: CGPoint(x: m.origin.x + 22, y: (m.bottomHit.y + m.origin.y) / 2),
+                fill: blue.withAlphaComponent(0.92),
+                in: ctx
+            )
+        }
+
+        // Combined gap span pill offset cleanly bottom-right (or flipped near screen edge)
+        let spanText = "\(Int(m.horizontalSpan.rounded())) × \(Int(m.verticalSpan.rounded()))"
+        var pillCenter = CGPoint(x: m.origin.x + 54, y: m.origin.y - 22)
+        if pillCenter.x > bounds.maxX - 56 { pillCenter.x = m.origin.x - 54 }
+        if pillCenter.y < bounds.minY + 24 { pillCenter.y = m.origin.y + 26 }
+        drawRulerPill(
+            text: spanText,
+            centeredAt: pillCenter,
+            fill: SnapCastPalette.badgeSurface,
+            in: ctx
+        )
+    }
+
+    private func drawRulerPill(text: String, centeredAt center: CGPoint, fill: NSColor, in ctx: CGContext) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let attr = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attr.size()
+        let padX: CGFloat = 6.5
+        let padY: CGFloat = 2.5
+        let w = ceil(textSize.width + padX * 2)
+        let h = ceil(textSize.height + padY * 2)
+        let clampedX = min(max(center.x - w / 2, bounds.minX + 6), bounds.maxX - w - 6)
+        let clampedY = min(max(center.y - h / 2, bounds.minY + 6), bounds.maxY - h - 6)
+        let pillRect = CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: w, height: h)
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+
+        ctx.saveGState()
+        ctx.setFillColor(fill.cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        ctx.setStrokeColor(SnapCastPalette.hairlineBorder.cgColor)
+        ctx.setLineWidth(0.5)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        attr.draw(at: NSPoint(x: pillRect.minX + padX, y: pillRect.minY + padY))
     }
 
     private func drawResizeHandles(in ctx: CGContext, for rect: CGRect) {
@@ -2389,6 +2887,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
         invalidateRenderCache()
         syncToolbarState()
         showAndPositionToolbar(animated: true)
+        scheduleAutoQRScan()
         delegate?.overlayViewDidLockSelection(self)
         needsDisplay = true
     }
@@ -2801,7 +3300,7 @@ public final class ScreenshotOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func updateCursorForSelectedMode(at localPoint: CGPoint) {
-        if toolbarView.containsInteractivePoint(localPoint) {
+        if toolbarView.containsInteractivePoint(localPoint) || qrPillView.containsInteractivePoint(localPoint) {
             NSCursor.arrow.set()
             return
         }

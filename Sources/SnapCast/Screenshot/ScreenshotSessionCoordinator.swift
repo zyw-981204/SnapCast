@@ -18,6 +18,7 @@ public final class ScreenshotSessionCoordinator {
     private var activePanels: [CGDirectDisplayID: ScreenshotOverlayPanel] = [:]
     private var activeViews: [CGDirectDisplayID: ScreenshotOverlayView] = [:]
     private var activeBoundaryEngines: [CGDirectDisplayID: BoundarySessionEngine] = [:]
+    private var scrollCaptureCoordinator: ScrollCaptureCoordinator?
     private var captureTask: Task<Void, Never>?
     private var isSessionActive: Bool = false
 
@@ -123,6 +124,8 @@ public final class ScreenshotSessionCoordinator {
     public func cancelSession() {
         captureTask?.cancel()
         captureTask = nil
+        scrollCaptureCoordinator?.cancel()
+        scrollCaptureCoordinator = nil
         dismissAllOverlays()
         isSessionActive = false
         NSCursor.arrow.set()
@@ -475,6 +478,32 @@ extension ScreenshotSessionCoordinator: ScreenshotOverlayViewDelegate {
         )
         cancelSession()
         onSwitchToRecord(globalRect, screen)
+    }
+
+    public func overlayView(_ view: ScreenshotOverlayView, didRequestScrollCapture selectionRect: CGRect) {
+        let screen = view.targetScreen
+        let globalRect = CoordinateMapper.screenLocalRectToAppKit(
+            selectionRect,
+            screenFrame: screen.frame
+        )
+        // Dismiss freeze overlays first so the user can freely scroll the live window underneath.
+        cancelSession()
+
+        let coordinator = ScrollCaptureCoordinator(
+            onCompleted: { [weak self] stitchedImage in
+                guard let self else { return }
+                self.scrollCaptureCoordinator = nil
+                self.startReannotateSession(image: stitchedImage)
+            },
+            onCancelled: { [weak self] in
+                self?.scrollCaptureCoordinator = nil
+            },
+            onFeedback: { [weak self] message in
+                self?.onExportCompleted(nil, message)
+            }
+        )
+        self.scrollCaptureCoordinator = coordinator
+        coordinator.start(captureRectGlobal: globalRect, screen: screen)
     }
 
     public func overlayView(

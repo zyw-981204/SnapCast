@@ -271,6 +271,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         recentParent.submenu = recentSubmenu
         menu.addItem(recentParent)
 
+        // Color History submenu (shown cleanly when eyedropper history is non-empty)
+        let savedColors = ColorHistoryStore.shared.load()
+        if !savedColors.isEmpty {
+            let colorParent = NSMenuItem(title: "取色历史", action: nil, keyEquivalent: "")
+            colorParent.image = NSImage(systemSymbolName: "eyedropper", accessibilityDescription: nil)
+            let colorSubmenu = NSMenu(title: "取色历史")
+
+            for color in savedColors.prefix(12) {
+                let hex = color.hexString
+                let rgb = ColorHistoryStore.rgbString(for: color)
+                let item = NSMenuItem(
+                    title: "\(hex)  \(rgb)",
+                    action: #selector(menuActionCopyColorHex(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = hex
+                item.image = makeColorSwatchImage(for: color)
+                colorSubmenu.addItem(item)
+            }
+
+            colorSubmenu.addItem(.separator())
+            let clearColorsItem = NSMenuItem(
+                title: "清空色板",
+                action: #selector(menuActionClearColorHistory),
+                keyEquivalent: ""
+            )
+            clearColorsItem.target = self
+            colorSubmenu.addItem(clearColorsItem)
+
+            colorParent.submenu = colorSubmenu
+            menu.addItem(colorParent)
+        }
+
         let openDirItem = NSMenuItem(
             title: "打开保存目录",
             action: #selector(menuActionOpenSaveDirectory),
@@ -416,6 +450,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func menuActionClearRecent() {
         recentExports.removeAll()
+    }
+
+    @objc private func menuActionCopyColorHex(_ sender: NSMenuItem) {
+        guard let hex = sender.representedObject as? String else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(hex, forType: .string)
+        ToastHUD.shared.show("已复制色值 \(hex)", style: .success)
+    }
+
+    @objc private func menuActionClearColorHistory() {
+        ColorHistoryStore.shared.clear()
+        ToastHUD.shared.show("已清空取色历史", style: .info)
+    }
+
+    private func makeColorSwatchImage(for color: RGBAColor) -> NSImage {
+        let size = NSSize(width: 14, height: 14)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let insetRect = rect.insetBy(dx: 0.75, dy: 0.75)
+            let path = NSBezierPath(roundedRect: insetRect, xRadius: 3.5, yRadius: 3.5)
+            NSColor(
+                srgbRed: color.r,
+                green: color.g,
+                blue: color.b,
+                alpha: 1.0
+            ).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 
     @objc private func menuActionOpenSaveDirectory() {
